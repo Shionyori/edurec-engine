@@ -23,7 +23,9 @@
 - 契约 v1（schema + fixtures + 校验器）与数据流文档；
 - 研究脚本归档到 `src/kg/research/`，生产路径与研究报告分离；
 - 文档分层（core / contracts / design / reference）；
-- 多峰多兴趣召回（`tower_kind="multi_interest"`，可选启用）已实现并接入训练/评估/推理/契约。
+- 多峰多兴趣召回（`tower_kind="multi_interest"`，可选启用）已实现并接入训练/评估/推理/契约；
+  并完成生产化：用户级灰度/回退、按类型分目录的可回滚模型、逐条推荐解释、
+  多样性/兴趣诊断指标与 `run_summary.json`。
 
 ---
 

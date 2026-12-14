@@ -136,9 +136,67 @@ checkpoint），模型名/信封 method 分别写为 `semantic_multi_interest_tw
 | `src/engine/models/recall/trainer.py` | `RecallExamples.history_items`；`build_model` 分支；多兴趣训练循环；`score_users` 支持 `history_items`；训练语料可传 `item_texts` |
 | `src/engine/pipeline/recall_pipeline.py` | 采样候选帧记录历史下标并传给 `score_users`；`evaluate_ranking` 同步 |
 | `src/engine/pipeline/infer_batch.py` | 多兴趣模型按最近历史下标序列打分；保留质量融合/已见过滤/去重/冷启动 |
-| `scripts/train_semantic.py` | CLI 参数、多兴趣诊断、checkpoint 字段 |
-| `scripts/run_batch_infer.py` | 多兴趣 checkpoint 恢复、信封模型名/方法/K |
-| `tests/test_multi_interest.py` | 20 项单测/链路测试 |
+| `src/engine/pipeline/explain.py` | 逐条推荐理由：多兴趣匹配兴趣头+代表历史资源；确定性双塔同源解释 |
+| `src/engine/pipeline/diagnostics.py` | 推理期兴趣诊断、解释覆盖率 |
+| `src/engine/pipeline/rollout.py` | 用户级稳定分桶灰度、主/回退模型结果合并 |
+| `scripts/train_semantic.py` | CLI 参数、多兴趣诊断、多样性指标、checkpoint 字段 |
+| `scripts/run_batch_infer.py` | 多兴趣 checkpoint 恢复、灰度/回滚、信封模型名/方法/K/rollout/diagnostics、`run_summary.json` |
+| `tests/test_multi_interest.py` | 32 项单测/链路测试（含 CLI 灰度端到端） |
+
+---
+
+## 4.5 生产化能力（可灰度 / 可度量 / 可回滚 / 可解释）
+
+### 可灰度
+
+- `run_batch_infer --rollout-percent P --rollout-seed S --fallback-model-dir DIR`：
+  按 `sha256(seed:user_id)` 稳定分桶，P% 用户走多兴趣主模型，其余走回退模型
+  （通常是确定性双塔），合并为同一份符合契约的推荐文件；
+- `P=100` 全量多兴趣；`P=0` 等价于全量回退；中间值为用户级灰度；
+- 平台 `handoff.sh` 通过环境变量透传：
+  `TOWER_KIND=multi_interest`、`MULTI_INTEREST_K`、`MULTI_INTEREST_ROLLOUT_PERCENT`、
+  `MULTI_INTEREST_ROLLOUT_SEED`；缺省保持 `TOWER_KIND=deterministic`；
+- 信封 `rollout` 记录模式（`full`/`canary`/`fallback`）、比例、种子、主/回退模型与
+  各自服务用户数，平台运行记录落库并在管理后台展示「灰度/回滚」。
+
+### 可回滚
+
+- 模型按类型分目录保存：`model/<tower_kind>/semantic_recall.pt`，
+  训练多兴趣不会覆盖已有确定性 checkpoint；
+- 回滚方式一：`bash scripts/handoff.sh --rollback`（等价于
+  `TOWER_KIND=deterministic bash scripts/handoff.sh --infer-only`，复用已保存确定性模型）；
+- 回滚方式二：多兴趣 checkpoint 上设 `--rollout-percent 0`，全量走回退模型；
+- 升级兼容：旧版单槽位 `model/semantic_recall.pt` 类型匹配时会自动迁移到对应类型目录；
+- 信封 `model.name` 随实际生效模型变化，平台运行记录可区分回滚行为。
+
+### 可度量
+
+- 训练报告新增 `recommendation_diversity`（全量 top-10）：
+  `category_coverage_mean`、`category_entropy_mean`、`dominant_category_share_mean`、
+  `catalog_coverage`；多兴趣额外输出 `head_usage_entropy_mean`、`head_usage_share`、
+  `effective_heads`；
+- 推理期新增 `collect_interest_diagnostics`（按当前快照计算兴趣头余弦/注意力熵）、
+  `reason_coverage`（解释覆盖率）写入信封 `diagnostics`；
+- 每次推理写出 `run_summary.json`：run_id、快照、模型、方法、灰度/回滚、用户/冷启动、
+  模型分流计数、诊断、离线指标摘要、契约校验结果、耗时；
+- 平台导入时落库 `recall_method / multi_interest_k / rollout_mode / rollout_percent /
+  reason_coverage / diagnostics`，管理后台展示召回方式、灰度、K、解释覆盖与多兴趣诊断。
+
+### 可解释
+
+- 多兴趣逐条解释：对推荐资源取 `argmax_k <interest_k, item>` 得命中兴趣头，
+  再取该头注意力权重最大的历史资源，理由形如
+  「匹配第 k 个兴趣方向：与《历史资源标题》相关」；
+- 确定性双塔：取与该推荐最相似的历史资源，理由形如「与你学过的《标题》相关」；
+- 冷启动：理由「热门内容推荐（新用户/暂无行为）」；
+- 理由写入信封 `reasons`，与主文件数组一一对应，经 `contracts/v1` 校验；
+  平台已支持导入并前端展示推荐理由。
+
+### 历史序列生产化
+
+- `multi_interest_dedup_history=True`：同一资源重复交互只保留最近一次，
+  避免重复点击主导注意力与推荐理由；训练/评估/推理均走
+  `select_history_ids` 同一口径。
 
 ---
 
@@ -160,7 +218,8 @@ python -m scripts.train_semantic --data-source sim --model-dir /tmp/edurec-mi-si
 | 纯文本相似度（不训练） | 0.2256 | 0.3912 | 0.6153 | 0.0832 | 0.1573 | – |
 | 纯热门 | **0.4210** | **0.6153** | **0.7940** | **0.1599** | **0.2654** | – |
 | 确定性双塔（默认） | 0.2004 | 0.3725 | 0.5856 | 0.0755 | 0.1484 | – |
-| **多峰多兴趣 K=4（默认）** | **0.2186** | **0.3847** | **0.6058** | **0.0778** | **0.1502** | **0.3661** |
+| **多峰多兴趣 K=4（去重历史后）** | **0.2347** | **0.3907** | **0.6047** | **0.0817** | **0.1596** | **0.3753** |
+| 多峰多兴趣 K=4（去重前基线） | 0.2186 | 0.3847 | 0.6058 | 0.0778 | 0.1502 | 0.3661 |
 | 多峰多兴趣 K=2 | 0.2206 | 0.3892 | 0.6012 | 0.0798 | 0.1530 | 0.1244 |
 | 多峰多兴趣 K=8 | 0.2292 | 0.3892 | 0.6315 | 0.0813 | 0.1628 | 0.4509 |
 
@@ -189,26 +248,31 @@ python contracts/v1/validate.py recommendations /tmp/edurec-mi-sim/recommendatio
 ## 6. 限制与后续
 
 1. **默认不启用**：保持 `tower_kind="deterministic"`，避免在真实大样本未验证时改变线上口径；
+   生产接入使用 `TOWER_KIND=multi_interest` 灰度/验证，异常时 `--rollback` 秒级回退；
 2. **真实数据验证**：目前平台真实快照很小且类目单一，需要更多真实行为/多类目快照重跑
    `train_semantic` 与 `interest_diagnostics`，并按实测重调质量权重；
-3. **历史顺序与行为类型未建模**：当前注意力只看资源向量，没有相对时间、行为强度
-   （view/click/favorite）与历史间隔；后续可在注意力 logits 中加入时间衰减/行为权重；
+3. **历史时间/行为类型未建模**：已实现重复资源去重与统一历史口径；相对时间衰减、
+   行为强度（view/click/favorite）的 token 权重仍可后续加在注意力 logits 中；
 4. **注意力实现轻量**：使用多头注意力池化而非 MIND 动态路由，后续可替换为学生侧
    capsule routing / self-attentive multi-interest，接口（K 个兴趣 + max 打分）不变；
 5. **真 transformer 编码器**：语义差异变大后，注意力温度/多样性权重需重扫；
-6. **契约不变**：如需在 platform 侧显式开关，只需在 `handoff.sh` 传
-   `--tower-kind multi_interest`（或在 engine 手动训练后用 `--infer-only` 刷新），
-   不需要改主文件协议。
+6. **平台接入已完成**：`handoff.sh` 已支持 `TOWER_KIND`/`MULTI_INTEREST_K`/
+   灰度比例/`--rollback`，信封与平台运行记录包含 rollout/diagnostics；
+   契约主文件格式不变。
 
 ## 7. 验收命令
 
 ```bash
 cd edurec-engine
-.venv/bin/python -m pytest -q                 # 210 项通过（含新增多兴趣测试）
+.venv/bin/python -m pytest -q                 # 222 项通过（含新增多兴趣生产化测试）
 .venv/bin/python -m scripts.train_semantic --data-source sim \
   --tower-kind multi_interest --multi-interest-k 4 --model-dir /tmp/edurec-mi-sim
 .venv/bin/python -m scripts.run_batch_infer --data-source sim \
   --model-dir /tmp/edurec-mi-sim --out-dir /tmp/edurec-mi-sim --top-n 10
+# 灰度 10% + 回退确定性模型
+.venv/bin/python -m scripts.run_batch_infer --data-source sim \
+  --model-dir /tmp/edurec-mi-sim --out-dir /tmp/edurec-canary --top-n 10 \
+  --rollout-percent 10 --fallback-model-dir /tmp/edurec-det-sim
 .venv/bin/python contracts/v1/validate.py recommendations \
   /tmp/edurec-mi-sim/recommendations.json \
   --envelope /tmp/edurec-mi-sim/recommendations.meta.json

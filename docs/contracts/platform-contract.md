@@ -212,10 +212,13 @@ Authorization: Bearer <管理员 access_token>
 | `generated_at` | 本次推理完成时刻，**Unix 秒**。平台目前只能把「导入时刻」当作 `updated_at` 返回给前端，因此这是唯一能说明结果真实新鲜度的来源 |
 | `run_id` / `snapshot_run_id` | 本次推理的标识 / 所用快照的 `run_id`，用于追溯「这批结果是基于哪份数据、可复现」 |
 | `model.name` / `model.version` | 模型标识。**换模型时这里变，主文件格式不变** |
-| `method.*` | 召回/精排/重排各自的方法名，纯描述性 |
+| `model.multi_interest_k` | 可选：多峰多兴趣的兴趣头数 K（非多兴趣模型不写） |
+| `method.*` | 召回/精排/重排各自的方法名，纯描述性（如 `multi_interest_two_tower`） |
+| `rollout` | 可选：`mode=full/canary/fallback`、`percent`、`seed`、主/回退模型与服务用户数（可灰度/可回滚追踪） |
+| `diagnostics` | 可选：`reason_coverage`、`model_usage`、`interest`（兴趣头余弦/注意力熵）、`offline`（离线指标摘要） |
 | `top_n` | 每用户输出的最大条数 |
 | `scores` | 每用户的分数，**顺序与主文件数组一一对应**。供未来重排/展示/离线评估使用 |
-| `reasons` | 可读的解释文案，**同一位置一一对应**。供未来做「为什么推荐这个」 |
+| `reasons` | 可读的解释文案，**同一位置一一对应**。多兴趣模型给出命中兴趣方向 + 代表历史资源 |
 
 **约束**：
 
