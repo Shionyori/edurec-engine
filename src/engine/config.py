@@ -83,6 +83,13 @@ class EngineConfig:
     # 多样性正则权重：权重过小（如 0.1）时 InfoNCE 的 max_k 会让一个头赢者通吃，
     # 其余头与它重合后正则梯度也归零（cos² 在重合点是驻点）；1.0 可稳定避免塌缩。
     multi_interest_diversity_weight: float = 1.0
+    # 多兴趣历史 token 是否去重（同一资源重复交互时只保留最近一次），
+    # 避免重复点击把注意力与解释都拉到单一资源上。
+    multi_interest_dedup_history: bool = True
+    # 用户级灰度比例（0-100）：仅在 run_batch_infer 提供 fallback checkpoint 时生效；
+    # 按 user_id + 种子稳定分桶，100 = 全量多兴趣，0 = 全量回退确定性模型。
+    multi_interest_rollout_percent: float = 100.0
+    multi_interest_rollout_seed: int = 0
     sparse_history_max: int = 2            # 「历史稀疏」评估：训练期只保留最近 N 条交互
                                            # （用于检验概率建模在冷启动/模糊需求上的价值）
     # 质量信号融合权重。CourseHub 在自建 MOOC 数据上网格搜索得到 (0.7, 0.2, 0.1)；
@@ -142,6 +149,10 @@ class EngineConfig:
             problems.append("multi_interest_diversity_weight 不能为负")
         if self.multi_interest_head_temperature <= 0:
             problems.append("multi_interest_head_temperature 必须 > 0")
+        if not (0.0 <= self.multi_interest_rollout_percent <= 100.0):
+            problems.append("multi_interest_rollout_percent 必须在 [0, 100] 内")
+        if self.multi_interest_rollout_seed < 0:
+            problems.append("multi_interest_rollout_seed 不能为负")
         if self.recall_sample_mode not in ("last_prefix", "all_prefixes"):
             problems.append(f"未知 recall_sample_mode: {self.recall_sample_mode!r}")
         if self.recall_epochs <= 0:

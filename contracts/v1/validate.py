@@ -344,6 +344,33 @@ def validate_envelope(path: str, main_payload=None) -> list[str]:
                         f"信封: scores[{uid!r}] 长度 {len(values)} "
                         f"与主文件 {len(main_payload[uid])} 不一致")
 
+    model = env.get("model")
+    if isinstance(model, dict) and "multi_interest_k" in model:
+        k = model["multi_interest_k"]
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            errors.append(
+                f"信封: model.multi_interest_k 必须 >= 1，实际 {k!r}")
+
+    rollout = env.get("rollout")
+    if rollout is not None:
+        if not isinstance(rollout, dict):
+            errors.append("信封: rollout 必须是对象")
+        else:
+            percent = rollout.get("percent")
+            if percent is not None and (
+                    isinstance(percent, bool)
+                    or not isinstance(percent, (int, float))
+                    or not (0 <= float(percent) <= 100)):
+                errors.append(
+                    f"信封: rollout.percent 必须在 [0, 100] 内，实际 {percent!r}")
+            mode = rollout.get("mode")
+            if mode is not None and not isinstance(mode, str):
+                errors.append("信封: rollout.mode 必须是字符串")
+
+    diagnostics = env.get("diagnostics")
+    if diagnostics is not None and not isinstance(diagnostics, dict):
+        errors.append("信封: diagnostics 必须是对象")
+
     reasons = env.get("reasons")
     if reasons is not None and not isinstance(reasons, dict):
         errors.append("信封: reasons 必须是对象")

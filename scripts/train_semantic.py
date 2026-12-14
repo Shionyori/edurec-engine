@@ -26,10 +26,11 @@ from engine.data.mooccube import load as load_mooccube
 from engine.data.platform import load as load_platform
 from engine.features.encoder import build_encoder, resource_text
 from engine.models.recall.trainer import (
-    build_history_index_tensor, build_interactions, prepare_item_matrix, train_tower,
+    build_history_index_tensor, build_interactions, prepare_item_matrix,
+    select_history_ids, train_tower,
 )
 from engine.pipeline.recall_pipeline import (
-    evaluate_popularity_sampled, evaluate_sampled,
+    evaluate_catalog_diversity, evaluate_popularity_sampled, evaluate_sampled,
     evaluate_text_similarity_sampled, need_text_from, split_user_interactions,
 )
 
@@ -167,9 +168,11 @@ def main() -> None:
             if not history or not acts:
                 continue
             ordered = sorted(history, key=lambda x: (x.ts, x.item))
-            ordered = ordered[-cfg.recall_max_need_items:]
-            histories.append([item_index[it.item] for it in ordered
-                              if it.item in item_index])
+            raw_ids = [item_index[it.item] for it in ordered
+                       if it.item in item_index]
+            histories.append(select_history_ids(
+                raw_ids, cfg.recall_max_need_items,
+                cfg.multi_interest_dedup_history))
         if histories:
             hist_idx = build_history_index_tensor(histories)
             tokens = model.item_embs_cache[hist_idx.clamp(min=0)]
@@ -179,6 +182,8 @@ def main() -> None:
     t0 = time.time()
     report["semantic_two_tower"] = evaluate_sampled(
         model, encoder, bundle, split, item_ids, cfg, n_negatives=n_neg)
+    report["recommendation_diversity"] = evaluate_catalog_diversity(
+        model, encoder, bundle, split, item_ids, cfg, top_k=10)
     if args.sparse_tail:
         report[f"semantic_two_tower_sparse{args.sparse_tail}"] = evaluate_sampled(
             model, encoder, bundle, split, item_ids, cfg, n_negatives=n_neg,
@@ -214,6 +219,13 @@ def main() -> None:
         print("\n=== 多兴趣诊断（K 个头是否分峰）===")
         for k, v in report["interest_diagnostics"].items():
             print(f"  {k:20s} {v:+.4f}")
+    if "recommendation_diversity" in report:
+        print("\n=== 推荐多样性 / 兴趣利用率（全量 top-10）===")
+        for k, v in report["recommendation_diversity"].items():
+            if isinstance(v, float):
+                print(f"  {k:26s} {v:+.4f}")
+            else:
+                print(f"  {k:26s} {v}")
 
     os.makedirs(cfg.model_dir, exist_ok=True)
     # 语料指纹：编码器的 IDF 权重来自语料，换一份资源数据就会产出不同的向量。

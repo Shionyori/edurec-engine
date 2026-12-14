@@ -17,7 +17,8 @@
       "properties": {
         "name": {"type": "string"},
         "version": {"type": "string"},
-        "encoder": {"type": "string"}
+        "encoder": {"type": "string"},
+        "multi_interest_k": {"type": "integer", "minimum": 1}
       }
     },
     "method": {
@@ -47,6 +48,25 @@
         "items": {"type": "string"}
       },
       "description": "可读解释文案，位置与主文件一一对应"
+    },
+    "rollout": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "灰度/回滚信息：mode=full|canary|fallback，percent=0-100",
+      "properties": {
+        "mode": {"type": "string"},
+        "percent": {"type": "number", "minimum": 0, "maximum": 100},
+        "seed": {"type": "integer"},
+        "primary_model": {"type": "string"},
+        "fallback_model": {"type": ["string", "null"]},
+        "primary_users": {"type": "integer", "minimum": 0},
+        "fallback_users": {"type": "integer", "minimum": 0}
+      }
+    },
+    "diagnostics": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "运行期诊断：reason_coverage / model_usage / interest / offline 指标摘要"
     }
   }
 }

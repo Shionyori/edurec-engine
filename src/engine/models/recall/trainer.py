@@ -69,9 +69,35 @@ def build_interactions(bundle) -> list[Interaction]:
             for b in bundle.behaviors]
 
 
+def select_history_ids(history_ids: list[int], max_items: int,
+                       dedup: bool = True) -> list[int]:
+    """从按时间升序的历史资源下标里选最近 `max_items` 个。
+
+    `dedup=True` 时同一资源只保留最近一次出现（去重后仍按时间升序），
+    使多兴趣注意力不会被重复交互拉向单一资源，同时保证训练/评估/推理
+    三个入口的历史口径完全一致。
+    """
+    if max_items <= 0:
+        return []
+    if not dedup:
+        return list(history_ids[-max_items:])
+    picked: list[int] = []
+    seen: set[int] = set()
+    for idx in reversed(history_ids):
+        if idx in seen:
+            continue
+        seen.add(idx)
+        picked.append(idx)
+        if len(picked) >= max_items:
+            break
+    picked.reverse()
+    return picked
+
+
 def build_examples(interactions: list[Interaction], item_index: dict[int, int],
                    max_need_items: int = 20, min_history: int = 1,
-                   mode: str = "all_prefixes") -> RecallExamples:
+                   mode: str = "all_prefixes",
+                   dedup_history: bool = True) -> RecallExamples:
     """按时间序构造「用历史需求预测下一门课」的样本。
 
     `mode="all_prefixes"`：每个用户第 i 个交互（0 基）都作正样本，需求文本由前 i 个交互拼成；
@@ -90,12 +116,15 @@ def build_examples(interactions: list[Interaction], item_index: dict[int, int],
         if mode == "last_prefix":
             if len(acts) <= min_history:
                 continue
-            history_acts = acts[:-1][-max_need_items:]
-            ex.need_texts.append(PREFIX_SEP.join(it.text for it in history_acts))
+            history_acts = acts[:-1]
+            used_need = history_acts[-max_need_items:]
+            ex.need_texts.append(PREFIX_SEP.join(it.text for it in used_need))
             ex.pos.append(item_index[acts[-1].item])
             ex.user_of.append(user)
-            ex.history_len.append(min(len(acts) - 1, max_need_items))
-            ex.history_items.append(tuple(item_index[it.item] for it in history_acts))
+            ex.history_len.append(min(len(history_acts), max_need_items))
+            raw_ids = [item_index[it.item] for it in history_acts]
+            ex.history_items.append(tuple(select_history_ids(
+                raw_ids, max_need_items, dedup_history)))
             continue
         if mode != "all_prefixes":
             raise ValueError(f"未知的样本构造模式: {mode!r}")
@@ -107,7 +136,9 @@ def build_examples(interactions: list[Interaction], item_index: dict[int, int],
                 ex.pos.append(item_index[act.item])
                 ex.user_of.append(user)
                 ex.history_len.append(min(len(history), max_need_items))
-                ex.history_items.append(tuple(item_index[it.item] for it in used))
+                raw_ids = [item_index[it.item] for it in history]
+                ex.history_items.append(tuple(select_history_ids(
+                    raw_ids, max_need_items, dedup_history)))
             history.append(act)
     return ex
 
@@ -178,10 +209,12 @@ def train_tower(encoder: Encoder, interactions: list[Interaction], item_ids: lis
     np.random.seed(config.seed)
 
     item_index = {item: i for i, item in enumerate(item_ids)}
-    examples = build_examples(interactions, item_index,
-                              max_need_items=config.recall_max_need_items,
-                              min_history=1,
-                              mode=getattr(config, "recall_sample_mode", "last_prefix"))
+    examples = build_examples(
+        interactions, item_index,
+        max_need_items=config.recall_max_need_items,
+        min_history=1,
+        mode=getattr(config, "recall_sample_mode", "last_prefix"),
+        dedup_history=getattr(config, "multi_interest_dedup_history", True))
     if len(examples) == 0:
         raise ValueError("没有可训练的样本：每个用户至少需要 2 次交互")
 
