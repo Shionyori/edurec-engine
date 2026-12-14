@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import numpy as np
@@ -14,12 +15,18 @@ from engine.features.encoder import LocalTfidfSvdEncoder, resource_text
 from engine.models.recall.multi_interest import MultiInterestTwoTower
 from engine.models.recall.trainer import (
     build_examples, build_history_index_tensor, build_interactions, build_model,
-    prepare_item_matrix, score_users, train_tower,
+    prepare_item_matrix, score_users, select_history_ids, train_tower,
 )
-from engine.pipeline.infer_batch import infer_batch
+from engine.pipeline.diagnostics import (
+    collect_interest_diagnostics, reason_coverage,
+)
+from engine.pipeline.infer_batch import infer_batch, write_handoff
 from engine.pipeline.recall_pipeline import (
-    evaluate_popularity_sampled, evaluate_sampled, evaluate_text_similarity_sampled,
-    split_user_interactions,
+    evaluate_catalog_diversity, evaluate_popularity_sampled, evaluate_sampled,
+    evaluate_text_similarity_sampled, split_user_interactions,
+)
+from engine.pipeline.rollout import (
+    assign_rollout_users, merge_batch_results, rollout_bucket_fraction,
 )
 from scripts.run_batch_infer import load_model
 
@@ -75,6 +82,16 @@ def _multi_peak_bundle() -> DataBundle:
         early = items[:4]
         late = items[4:]
         for item in early * 4 + late * 2:        # 16 + 8 = 24 条
+            ts += 1
+            rows.append((user, item, ts))
+    return _bundle(rows)
+
+
+def _infer_bundle() -> DataBundle:
+    """推理用夹具：每个用户只交互前 4 门课，后 4 门课留作可推荐候选。"""
+    rows, ts = [], 1_000
+    for user in (1, 2, 3, 4):
+        for item in (10, 110, 20, 120, 10, 110, 20, 120):
             ts += 1
             rows.append((user, item, ts))
     return _bundle(rows)
@@ -374,9 +391,9 @@ def _save_multi_checkpoint(model, enc, bundle, item_ids, cfg, path: Path,
         "encoder_version": enc.version,
         "corpus_fingerprint": fingerprint,
         "item_ids": item_ids,
-        "model_name": "semantic_multi_interest_two_tower",
+        "model_name": ("semantic_two_tower" if tower_kind == "deterministic"
+                       else f"semantic_{tower_kind}_two_tower"),
         "tower_kind": tower_kind,
-        "multi_interest_k": cfg.multi_interest_k,
         "config": {
             "recall_embed_dim": cfg.recall_embed_dim,
             "recall_hidden_dim": cfg.recall_hidden_dim,
@@ -384,11 +401,15 @@ def _save_multi_checkpoint(model, enc, bundle, item_ids, cfg, path: Path,
             "quality_w_rating": cfg.quality_w_rating,
             "quality_w_popularity": cfg.quality_w_popularity,
             "top_n": cfg.top_n,
+        },
+    }
+    if tower_kind == "multi_interest":
+        ckpt["multi_interest_k"] = cfg.multi_interest_k
+        ckpt["config"].update({
             "multi_interest_k": cfg.multi_interest_k,
             "multi_interest_diversity_weight": cfg.multi_interest_diversity_weight,
             "multi_interest_head_temperature": cfg.multi_interest_head_temperature,
-        },
-    }
+        })
     torch.save(ckpt, str(path))
 
 
@@ -423,3 +444,217 @@ def test_load_model_still_rejects_gaussian_checkpoint(tmp_path):
                            tower_kind="gaussian")
     with pytest.raises(SystemExit, match="gaussian"):
         load_model(_cfg(model_dir=str(tmp_path)), bundle, str(path))
+
+
+# --- 生产化：历史去重、可解释、可度量、灰度与回滚 ---
+
+def test_select_history_ids_keeps_latest_unique_and_bounded():
+    assert select_history_ids([1, 2, 1, 3, 2], 3, dedup=True) == [1, 3, 2]
+    assert select_history_ids([1, 2, 1, 3, 2], 3, dedup=False) == [1, 3, 2]
+    assert select_history_ids([1, 2, 3], 2, dedup=True) == [2, 3]
+    assert select_history_ids([], 5) == []
+
+
+def test_build_examples_dedups_history_items_when_enabled():
+    rows = []
+    ts = 1
+    # 用户先反复看 10，再看 110、20：去重后历史应只保留 [10, 110, 20]
+    for item in (10, 10, 10, 110, 20, 30):
+        ts += 1
+        rows.append((1, item, ts))
+    bundle = _bundle(rows)
+    item_ids = sorted(r.resource_id for r in bundle.resources)
+    item_index = {item: i for i, item in enumerate(item_ids)}
+    ex = build_examples(build_interactions(bundle), item_index,
+                        max_need_items=10, mode="last_prefix", dedup_history=True)
+    assert len(ex) == 1
+    idx_to_id = {v: k for k, v in item_index.items()}
+    hist_ids = [idx_to_id[h] for h in ex.history_items[0]]
+    assert hist_ids == [10, 110, 20]
+    ex_nodedup = build_examples(build_interactions(bundle), item_index,
+                                max_need_items=10, mode="last_prefix",
+                                dedup_history=False)
+    assert len(ex_nodedup.history_items[0]) == 5
+
+
+def test_multi_interest_inference_generates_aligned_reasons():
+    model, enc, _, _, item_ids, cfg = _trained_multi(cfg=_cfg(top_n=3))
+    bundle = _infer_bundle()
+    result = infer_batch(model, enc, bundle, cfg, item_ids=item_ids)
+    assert all(len(rec.item_ids) == 3 for rec in result.recommendations.values())
+    assert reason_coverage(result) > 0.0
+    for rec in result.recommendations.values():
+        assert len(rec.reasons) == len(rec.item_ids)
+        assert all(r for r in rec.reasons)
+    reasons = [r for rec in result.recommendations.values() for r in rec.reasons]
+    assert any("兴趣方向" in r for r in reasons)
+    assert any("课程" in r or "资源" in r for r in reasons)
+
+
+def test_deterministic_inference_also_generates_reasons():
+    cfg = _cfg(tower_kind="deterministic", top_n=2)
+    model, enc, _, _, item_ids, _ = _trained_multi(cfg=cfg)
+    bundle = _infer_bundle()
+    result = infer_batch(model, enc, bundle, cfg, item_ids=item_ids)
+    assert all(len(rec.item_ids) == 2 for rec in result.recommendations.values())
+    for rec in result.recommendations.values():
+        assert len(rec.reasons) == len(rec.item_ids)
+        assert all(r for r in rec.reasons)
+    reasons = [r for rec in result.recommendations.values() for r in rec.reasons]
+    assert any("与你学过的" in r for r in reasons)
+
+
+def test_write_handoff_writes_reasons_aligned_with_main(tmp_path):
+    from contracts.v1.validate import validate_envelope, validate_recommendations
+    model, enc, _, _, item_ids, cfg = _trained_multi(cfg=_cfg(top_n=2))
+    result = infer_batch(model, enc, _infer_bundle(), cfg, item_ids=item_ids)
+    main = tmp_path / "recommendations.json"
+    env = tmp_path / "recommendations.meta.json"
+    write_handoff(result, str(main), str(env), {"contract_version": 1})
+    assert validate_recommendations(str(main)) == []
+    assert validate_envelope(str(env), json.loads(main.read_text("utf-8"))) == []
+    payload = json.loads(main.read_text("utf-8"))
+    env_payload = json.loads(env.read_text("utf-8"))
+    assert set(env_payload["reasons"]) == set(payload)
+    for uid, items in payload.items():
+        assert len(env_payload["reasons"][uid]) == len(items)
+        assert all(env_payload["reasons"][uid])
+
+
+def test_catalog_diversity_and_interest_usage_metrics():
+    model, enc, bundle, split, item_ids, cfg = _trained_multi()
+    metrics = evaluate_catalog_diversity(model, enc, bundle, split, item_ids, cfg,
+                                         top_k=2)
+    assert metrics["n_users"] > 0
+    assert metrics["top_k"] == 2
+    assert 0.0 <= metrics["category_entropy_mean"] <= 1.0 + 1e-9
+    assert 0.0 <= metrics["catalog_coverage"] <= 1.0 + 1e-9
+    assert metrics["effective_heads"] >= 1
+    assert sum(metrics["head_usage_share"]) == pytest.approx(1.0, abs=1e-6)
+
+
+def test_collect_interest_diagnostics_reports_non_collapse_or_finite():
+    model, enc, bundle, _, item_ids, cfg = _trained_multi()
+    diag = collect_interest_diagnostics(model, enc, bundle, item_ids, cfg)
+    assert set(diag) >= {"pairwise_cosine_mean", "attn_entropy_mean"}
+    assert -1.0 <= diag["pairwise_cosine_mean"] <= 1.0 + 1e-9
+    assert diag["attn_entropy_mean"] >= 0.0
+
+
+def test_rollout_bucketing_is_stable_and_boundary_exact():
+    users = list(range(1, 501))
+    assert assign_rollout_users(users, 0, seed=0) == set()
+    assert assign_rollout_users(users, 100, seed=0) == set(users)
+    picked = assign_rollout_users(users, 20, seed=7)
+    again = assign_rollout_users(users, 20, seed=7)
+    assert picked == again
+    assert 0.1 < len(picked) / len(users) < 0.3
+    assert all(0.0 <= rollout_bucket_fraction(u, 7) < 1.0 for u in users[:20])
+
+
+def test_merge_batch_results_combines_disjoint_users_and_rejects_overlap():
+    model, enc, bundle, _, item_ids, cfg = _trained_multi(cfg=_cfg(top_n=1))
+    a = infer_batch(model, enc, bundle, cfg, item_ids=item_ids, target_users=[1, 2])
+    b = infer_batch(model, enc, bundle, cfg, item_ids=item_ids, target_users=[3, 4])
+    merged = merge_batch_results(a, b)
+    assert set(merged.recommendations) == {1, 2, 3, 4}
+    assert merged.model_usage == {"multi_interest": 2, "deterministic": 2}
+    with pytest.raises(ValueError, match="重复用户"):
+        merge_batch_results(a, a)
+
+
+def test_config_validates_rollout_bounds():
+    with pytest.raises(ValueError, match="rollout_percent"):
+        EngineConfig(multi_interest_rollout_percent=101).validate()
+    with pytest.raises(ValueError, match="rollout_percent"):
+        EngineConfig(multi_interest_rollout_percent=-1).validate()
+    with pytest.raises(ValueError, match="rollout_seed"):
+        EngineConfig(multi_interest_rollout_seed=-1).validate()
+
+
+def test_envelope_validator_checks_rollout_and_multi_interest_fields(tmp_path):
+    from contracts.v1.validate import validate_envelope
+    bad = tmp_path / "bad.meta.json"
+    bad.write_text(json.dumps({
+        "contract_version": 1,
+        "model": {"name": "x", "multi_interest_k": 0},
+        "rollout": {"mode": "canary", "percent": 120},
+        "diagnostics": [],
+    }), encoding="utf-8")
+    errors = validate_envelope(str(bad))
+    assert any("multi_interest_k" in e for e in errors)
+    assert any("rollout.percent" in e for e in errors)
+    assert any("diagnostics" in e for e in errors)
+
+
+def test_run_batch_infer_cli_canary_rollout_end_to_end(tmp_path):
+    """端到端：多兴趣 + 50% 灰度回退 + 解释对齐 + 诊断/摘要 + 契约校验。"""
+    import os
+    import subprocess
+    import sys
+    from engine.data.io import load_bundle, save_bundle
+    from engine.data.schema import Rating
+    from engine.features.encoder import build_encoder
+    from contracts.v1.validate import validate_envelope, validate_recommendations
+
+    root = Path(__file__).resolve().parents[1]
+    fixture = _infer_bundle()
+    fixture.ratings.append(Rating(user_id=1, resource_id=10, score=5, ts=1001))
+    save_bundle(fixture, str(tmp_path / "dataset" / "sim"))
+    bundle = load_bundle(str(tmp_path / "dataset" / "sim"))
+    item_ids = sorted(r.resource_id for r in bundle.resources)
+    texts = {r.resource_id: resource_text(r) for r in bundle.resources}
+    interactions = build_interactions(bundle)
+
+    cfg_det = EngineConfig(
+        data_source="sim", seed=42, recall_epochs=2, recall_batch_size=4,
+        model_dir=str(tmp_path / "model" / "deterministic"))
+    cfg_mi = EngineConfig(
+        data_source="sim", seed=42, recall_epochs=2, recall_batch_size=4,
+        model_dir=str(tmp_path / "model" / "multi_interest"),
+        tower_kind="multi_interest", multi_interest_k=4)
+    for cfg, kind in ((cfg_det, "deterministic"), (cfg_mi, "multi_interest")):
+        enc = build_encoder(cfg)
+        model = train_tower(enc, interactions, item_ids, cfg,
+                            kind=kind, item_texts=texts)
+        path = tmp_path / "model" / kind / "semantic_recall.pt"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _save_multi_checkpoint(model, enc, bundle, item_ids, cfg, path,
+                               tower_kind=kind)
+
+    out_dir = tmp_path / "out"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join(
+        [str(root), str(root / "src"), env.get("PYTHONPATH", "")])
+    cmd = [
+        sys.executable, "-m", "scripts.run_batch_infer",
+        "--data-source", "sim",
+        "--model-dir", str(tmp_path / "model" / "multi_interest"),
+        "--fallback-model-dir", str(tmp_path / "model" / "deterministic"),
+        "--out-dir", str(out_dir),
+        "--top-n", "2", "--rollout-percent", "50", "--rollout-seed", "7",
+    ]
+    proc = subprocess.run(cmd, cwd=str(tmp_path), env=env,
+                          capture_output=True, text=True)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+    main_path = out_dir / "recommendations.json"
+    env_path = out_dir / "recommendations.meta.json"
+    summary_path = out_dir / "run_summary.json"
+    assert main_path.is_file() and env_path.is_file() and summary_path.is_file()
+    payload = json.loads(main_path.read_text("utf-8"))
+    meta = json.loads(env_path.read_text("utf-8"))
+    summary = json.loads(summary_path.read_text("utf-8"))
+    assert validate_recommendations(str(main_path)) == []
+    assert validate_envelope(str(env_path), payload) == []
+    assert meta["rollout"]["mode"] == "canary"
+    assert meta["rollout"]["percent"] == 50.0
+    assert meta["rollout"]["primary_users"] + meta["rollout"]["fallback_users"] == 4
+    assert set(meta["reasons"]) == set(payload)
+    for uid, items in payload.items():
+        assert len(meta["reasons"][uid]) == len(items)
+        assert all(meta["reasons"][uid])
+    assert meta["diagnostics"]["reason_coverage"] == 1.0
+    assert summary["contract_validation"] == "passed"
+    assert sum(summary["model_usage"].values()) == 4
+    assert "offline" in meta["diagnostics"] or "interest" in meta["diagnostics"]
