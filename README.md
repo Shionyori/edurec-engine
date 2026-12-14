@@ -77,8 +77,10 @@ python -m scripts.train_semantic --data-source mooccube --tower-kind multi_inter
 
 产出：
 
-- `model/semantic_recall.pt`：模型 + 编码器版本 + 语料指纹 + `item_ids`
-- `model/metrics_semantic.json`：本次指标（含纯文本 / 热门两条对照基线）
+- `model/semantic_recall.pt`：模型 + 编码器版本 + 语料指纹 + `item_ids`（默认 `--model-dir`；
+  platform `handoff.sh` 按模型类型保存为 `model/deterministic/` 与 `model/multi_interest/`）
+- `model/metrics_semantic.json`：本次指标（含纯文本 / 热门两条对照基线、`recommendation_diversity`、
+  多兴趣时含 `interest_diagnostics`）
 
 `--data-source` **必填**，避免拿错轨道训练。
 
@@ -95,9 +97,23 @@ python -m scripts.run_batch_infer \
 | 文件 | 内容 |
 |---|---|
 | `model/recommendations.json` | 主文件：`{平台 user_id: [平台 resource_id, …]}`，按相关性降序、已去重、覆盖全量用户 |
-| `model/recommendations.meta.json` | 旁挂信封：分数、模型标识、`run_id`、快照 `run_id`、质量权重 |
+| `model/recommendations.meta.json` | 旁挂信封：分数、模型标识、`multi_interest_k`、`rollout`、`diagnostics`、逐条 `reasons`、`run_id`、快照 `run_id`、质量权重 |
+| `model/run_summary.json` | 运行摘要：run_id、快照、模型/方法、灰度/回滚、用户/冷启动、模型分流、解释覆盖率、兴趣诊断、离线指标摘要、契约校验、耗时 |
 
-推理前会校验编码器版本与**资源语料指纹**；写出后立即跑契约校验器，违规即非零退出。
+可选灰度/回滚（与 `multi_interest` checkpoint 配合）：
+
+```bash
+# 10% 用户多兴趣，其余走确定性回退模型
+python -m scripts.run_batch_infer --data-source platform \
+  --model-dir model/multi_interest --out-dir model --top-n 10 \
+  --rollout-percent 10 --fallback-model-dir model/deterministic
+# 全量回滚到确定性
+python -m scripts.run_batch_infer --data-source platform \
+  --model-dir model/multi_interest --out-dir model \
+  --rollout-percent 0 --fallback-model-dir model/deterministic
+```
+
+推理前会校验编码器版本与**资源语料指纹**；写出后立即跑契约校验器（主文件+信封），违规即非零退出。
 `--data-source` 同样必填；产物要给 platform 时必须用 `platform` 轨道。
 
 ## 交接契约（可执行）
@@ -129,10 +145,14 @@ engine 是 platform 的离线推荐引擎。日常使用在 platform 仓库执�
 cd ../edurec-platform
 bash scripts/handoff.sh               # 导出快照 → 校验 → 训练 → 推理 → 校验产物 → 回传导入
 bash scripts/handoff.sh --infer-only  # 复用已有模型，只导出 → 推理 → 导入
+TOWER_KIND=multi_interest MULTI_INTEREST_K=4 bash scripts/handoff.sh   # 多峰多兴趣
+TOWER_KIND=multi_interest MULTI_INTEREST_ROLLOUT_PERCENT=10 bash scripts/handoff.sh  # 10% 灰度
+bash scripts/handoff.sh --rollback    # 回滚到已保存的 deterministic 模型
 ```
 
 `handoff.sh` 会自动用本仓库的 `.venv` 完成训练与全量推理，并把
-`model/recommendations.json` 拷回 platform 导入。
+`model/recommendations.json`、`model/recommendations.meta.json`、`model/run_summary.json`
+拷回 platform 导入/留存。
 
 ## 独立演示
 

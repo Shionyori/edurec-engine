@@ -116,16 +116,19 @@ engine 推理完成后写出结果文件，由人工或脚本拷到 platform，�
 
 | 环节 | 路径 |
 |---|---|
-| engine 写出 | `<engine>/model/recommendations.json` |
-| 拷入 platform | `<platform>/backend/data/recommendations.json` |
+| engine 写出（主文件） | `<engine>/model/recommendations.json` |
+| engine 写出（旁挂信封，可选） | `<engine>/model/recommendations.meta.json` |
+| engine 写出（运行摘要） | `<engine>/model/run_summary.json` |
+| 拷入 platform | `<platform>/backend/data/recommendations.json`（+ `.meta.json` / `run_summary.json`） |
 
 platform 侧的实际路径由配置项 `engine.recommendations_file` 决定（默认即上表值，相对 `backend/`）。
 拷贝动作目前是手动的（`scripts/handoff.sh` 第 ⑤ 步），engine 不需要知道 platform 的目录布局。
 
 > engine 侧默认写到 `cfg.model_dir`（默认 `"model"`），相对**当前工作目录**解析；
 > `run_batch_infer` 可用 `--out-dir` 覆盖产物目录、`--model-dir` 覆盖模型目录。
-> `handoff.sh` 使用默认路径，因此它要求**在 engine 仓库根目录运行推理**——
-> 否则产物会落在别处，而 platform 的拷贝步骤仍去 `model/` 找它。
+> `handoff.sh` 按模型类型使用 `model/<tower_kind>/`（如 `model/deterministic/`、
+> `model/multi_interest/`）保存 checkpoint，产物仍写到 `model/` 根目录，因此要求在
+> engine 仓库根目录运行推理（或显式指定 MODEL_ROOT）。
 
 ### 主文件格式（**逐字节严格**）
 
@@ -303,7 +306,9 @@ Authorization: Bearer <管理员 access_token>
 | 按相关性降序 | ✅ 语义分与质量分融合后降序，顺序即排名 |
 | 自行去重 | ✅ 出口按 `argsort` 下标取候选，天然唯一；测试断言无重复 |
 | 硬约束「先写临时文件再原子重命名」 | ✅ `write_handoff` 写 `*.tmp` 后 `os.replace` |
-| 旁挂信封 | ✅ 写出 `recommendations.meta.json`，含 `scores`、模型标识、质量权重、`run_id` / `snapshot_run_id`；`--no-envelope` 可关闭 |
+| 旁挂信封 | ✅ 写出 `recommendations.meta.json`，含 `scores`、模型标识（含 `multi_interest_k`）、质量权重、`run_id` / `snapshot_run_id`、`method`、`rollout`、`diagnostics`、逐条 `reasons`；`--no-envelope` 可关闭 |
+| 可灰度/可回滚 | ✅ `--rollout-percent` + `--fallback-model-dir` 用户级分桶；`--rollout-percent 0` / `handoff.sh --rollback` 回退；模型分目录不覆盖 |
+| 可度量 | ✅ `run_summary.json` + 信封 `diagnostics`；平台运行记录落库并在管理后台展示 |
 | 推荐里不含已交互内容 | ✅ 出口按 `behaviors` 过滤该用户已交互的课程 |
 | 训练/推理口径一致 | ✅ 推理前校验编码器版本**与资源语料指纹**，不一致时明确报错退出 |
 | 加载前校验 `files_sha256` | ✅ `platform.py` 在 `meta.json` 带校验和时逐个比对，不匹配直接 `ValueError` |
@@ -316,7 +321,7 @@ Authorization: Bearer <管理员 access_token>
 | 项 | 现状 | 说明 |
 |---|---|---|
 | `categories.csv` | engine 不读取 | 只用 `category_id` 整数，保留该文件便于人工核对 |
-| 产物路径 | 默认固定单槽位 `model/`；`run_batch_infer` 已支持 `--out-dir` | platform 约定读单一文件；切换数据源轨道时用 `--out-dir` 或先备份 |
+| 产物路径 | `run_batch_infer` 支持 `--out-dir` / `--model-dir`；`handoff.sh` 使用分类型模型目录 `model/<tower_kind>/` 与根目录产物 | 模型 checkpoint 互不覆盖；平台仍只读根目录 `recommendations.json`（+ `.meta.json`） |
 | 信封 `generated_at` | ✅ 已写；`run_id` 也已写 | 平台用它展示真实新鲜度 |
 | 多路召回 | 当前单路语义 + 质量融合 | 一旦合并多路候选，必须在出口补显式去重 |
 | `metadata_json.created_at` | 已读入 metadata，未用于特征 | 新资源加权属于后续模型工作 |
