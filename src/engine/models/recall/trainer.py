@@ -25,6 +25,7 @@ import torch
 from ...data.access import BundleAccess
 from ...features.encoder import Encoder
 from .gaussian import GaussianTwoTower
+from .multi_interest import MultiInterestTwoTower
 from .semantic import TwoTowerSemantic, fuse_quality, normalize_minmax, rank_percentile
 
 PREFIX_SEP = " "
@@ -48,6 +49,9 @@ class RecallExamples:
     pos: list[int] = field(default_factory=list)
     user_of: list[int] = field(default_factory=list)
     history_len: list[int] = field(default_factory=list)   # 构造该需求用了多少条历史
+    # 构造该需求所用历史资源的**下标**（对应 item_ids 顺序），供多兴趣模型
+    # 逐条编码历史、而不是只看拼接后的需求文本。与 need_texts 一一对应。
+    history_items: list[tuple[int, ...]] = field(default_factory=list)
 
     def __len__(self) -> int:
         return len(self.pos)
@@ -86,22 +90,25 @@ def build_examples(interactions: list[Interaction], item_index: dict[int, int],
         if mode == "last_prefix":
             if len(acts) <= min_history:
                 continue
-            history = [it.text for it in acts[:-1]]
-            ex.need_texts.append(PREFIX_SEP.join(history[-max_need_items:]))
+            history_acts = acts[:-1][-max_need_items:]
+            ex.need_texts.append(PREFIX_SEP.join(it.text for it in history_acts))
             ex.pos.append(item_index[acts[-1].item])
             ex.user_of.append(user)
-            ex.history_len.append(min(len(history), max_need_items))
+            ex.history_len.append(min(len(acts) - 1, max_need_items))
+            ex.history_items.append(tuple(item_index[it.item] for it in history_acts))
             continue
         if mode != "all_prefixes":
             raise ValueError(f"未知的样本构造模式: {mode!r}")
-        history: list[str] = []
+        history: list[Interaction] = []
         for pos_idx, act in enumerate(acts):
             if pos_idx >= min_history:
-                ex.need_texts.append(PREFIX_SEP.join(history[-max_need_items:]))
+                used = history[-max_need_items:]
+                ex.need_texts.append(PREFIX_SEP.join(it.text for it in used))
                 ex.pos.append(item_index[act.item])
                 ex.user_of.append(user)
                 ex.history_len.append(min(len(history), max_need_items))
-            history.append(act.text)
+                ex.history_items.append(tuple(item_index[it.item] for it in used))
+            history.append(act)
     return ex
 
 
@@ -113,7 +120,7 @@ def popular_negatives(interactions: list[Interaction], item_index: dict[int, int
 
 
 def build_model(kind: str, in_dim: int, config):
-    """按 `tower_kind` 构造塔：deterministic（阶段一）或 gaussian（阶段二）。"""
+    """按 `tower_kind` 构造塔：deterministic / gaussian / multi_interest。"""
     if kind == "deterministic":
         return TwoTowerSemantic(
             in_dim=in_dim, out_dim=config.recall_embed_dim,
@@ -127,12 +134,40 @@ def build_model(kind: str, in_dim: int, config):
             variance_floor=getattr(config, "gaussian_variance_floor", 0.05),
             max_std=getattr(config, "gaussian_max_std", 10.0),
             history_signal=getattr(config, "gaussian_history_signal", True))
-    raise ValueError(f"未知的 tower_kind: {kind!r}（可选 deterministic / gaussian）")
+    if kind == "multi_interest":
+        return MultiInterestTwoTower(
+            in_dim=in_dim, out_dim=config.recall_embed_dim,
+            hidden=config.recall_hidden_dim, dropout=config.recall_dropout,
+            temperature=config.recall_temperature,
+            num_interests=getattr(config, "multi_interest_k", 4),
+            diversity_weight=getattr(config, "multi_interest_diversity_weight", 0.1),
+            head_temperature=getattr(config, "multi_interest_head_temperature", 1.0))
+    raise ValueError(
+        f"未知的 tower_kind: {kind!r}（可选 deterministic / gaussian / multi_interest）")
+
+
+def build_history_index_tensor(history_items, device: str = "cpu") -> torch.Tensor:
+    """把每条样本的历史资源下标序列填成 `(B, L)` 的 padding 张量。
+
+    不足 L 的位置填 `-1`，多兴趣模型会按 mask 屏蔽它们。空历史也保留一个
+    padding 位置，避免上游拿到 `L=0` 的非法张量。
+    """
+    rows = [list(seq) for seq in history_items]
+    if not rows:
+        return torch.zeros((0, 1), dtype=torch.long, device=device)
+    max_len = max(1, max((len(seq) for seq in rows), default=0))
+    out = torch.full((len(rows), max_len), -1, dtype=torch.long, device=device)
+    for row, seq in enumerate(rows):
+        seq = seq[-max_len:]
+        if seq:
+            out[row, :len(seq)] = torch.tensor(seq, dtype=torch.long, device=device)
+    return out
 
 
 def train_tower(encoder: Encoder, interactions: list[Interaction], item_ids: list[int],
                 config, kind: str | None = None, device: str = "cpu",
-                verbose: bool = False):
+                verbose: bool = False,
+                item_texts: dict[int, str] | None = None):
     """训练召回塔。`kind` 默认取 `config.tower_kind`。
 
     `item_ids` 是全部资源 ID（升序），其文本编码构成资源塔的输入空间；
@@ -150,10 +185,13 @@ def train_tower(encoder: Encoder, interactions: list[Interaction], item_ids: lis
     if len(examples) == 0:
         raise ValueError("没有可训练的样本：每个用户至少需要 2 次交互")
 
-    text_of = {}
-    for it in interactions:
-        text_of.setdefault(it.item, it.text)
-    corpus = [text_of.get(item, "") for item in item_ids]
+    if item_texts is not None:
+        corpus = [item_texts.get(item, "") for item in item_ids]
+    else:
+        text_of = {}
+        for it in interactions:
+            text_of.setdefault(it.item, it.text)
+        corpus = [text_of.get(item, "") for item in item_ids]
     encoder.fit(corpus)
 
     if verbose:
@@ -162,19 +200,27 @@ def train_tower(encoder: Encoder, interactions: list[Interaction], item_ids: lis
 
     with torch.no_grad():
         item_embs = torch.tensor(encoder.encode(corpus), dtype=torch.float32, device=device)
-        need_embs = torch.tensor(encoder.encode(examples.need_texts),
-                                 dtype=torch.float32, device=device)
+        need_embs = (None if kind == "multi_interest" else
+                     torch.tensor(encoder.encode(examples.need_texts),
+                                  dtype=torch.float32, device=device))
     pos_idx = torch.tensor(examples.pos, dtype=torch.long, device=device)
     hist_len = torch.tensor(examples.history_len, dtype=torch.long, device=device)
+    hist_idx = (build_history_index_tensor(examples.history_items, device=device)
+                if kind == "multi_interest" else None)
 
     model = build_model(kind, int(item_embs.size(1)), config).to(device)
     opt = torch.optim.Adam(model.parameters(), lr=config.recall_lr)
 
     neg_embs = None
+    neg_idx = None
     if config.recall_neg_items > 0:
         hot = popular_negatives(interactions, item_index, config.recall_neg_items)
         if hot:
-            neg_embs = item_embs[torch.tensor(hot, dtype=torch.long, device=device)]
+            hot_t = torch.tensor(hot, dtype=torch.long, device=device)
+            if kind == "multi_interest":
+                neg_idx = hot_t
+            else:
+                neg_embs = item_embs[hot_t]
 
     n = len(examples)
     rng = np.random.default_rng(config.seed)
@@ -187,9 +233,13 @@ def train_tower(encoder: Encoder, interactions: list[Interaction], item_ids: lis
             if len(batch) < 2:
                 continue          # in-batch 负样本至少要有 2 条才有对比信号
             b_idx = torch.tensor(batch, dtype=torch.long, device=device)
-            loss = model(need_embs[b_idx], item_embs[pos_idx[b_idx]],
-                         neg_emb=neg_embs, tau=config.recall_temperature,
-                         history_len=hist_len[b_idx])
+            if kind == "multi_interest":
+                loss = model(item_embs, hist_idx[b_idx], pos_idx[b_idx],
+                             neg_idx=neg_idx, tau=config.recall_temperature)
+            else:
+                loss = model(need_embs[b_idx], item_embs[pos_idx[b_idx]],
+                             neg_emb=neg_embs, tau=config.recall_temperature,
+                             history_len=hist_len[b_idx])
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -242,12 +292,28 @@ def prepare_item_matrix(model, encoder: Encoder, item_texts: list[str],
 @torch.no_grad()
 def score_users(model, encoder: Encoder, need_texts: list[str],
                 device: str = "cpu",
-                history_len: list[int] | None = None) -> np.ndarray:
+                history_len: list[int] | None = None,
+                history_items: list[list[int]] | None = None) -> np.ndarray:
     """给一批学生需求打分全部资源，返回 (n_users, n_items) 分数矩阵。
 
     两种塔走同一套代码：确定性塔把自己的点表示当成 σ≈0 的退化分布，
     因此这里统一按「负的 W₂²」计算，确定性塔下等价于内积（差一个常数）。
+
+    多峰多兴趣塔需要 `history_items`：每个用户的历史资源下标序列（对应 `item_ids`
+    顺序，与 `item_embs_cache` 的行号对齐）。此时不需要拼接需求文本，直接用历史
+    资源向量做 K 头注意力池化，再按 `max_k <interest_k, item>` 打分。
     """
+    if isinstance(model, MultiInterestTwoTower):
+        n_items = model.item_embs_cache.size(0)
+        if history_items is None:
+            raise ValueError(
+                "multi_interest 模型打分需要 history_items（与 item_ids 对齐的资源下标序列）")
+        if len(history_items) == 0:
+            return np.zeros((0, n_items), dtype=np.float32)
+        hist_idx = build_history_index_tensor(history_items, device=device)
+        interests, _ = model.interests_from_history_idx(hist_idx, model.item_embs_cache)
+        return model.score_interests(interests, model.item_embs_cache).cpu().numpy()
+
     if not need_texts:
         n_items = model.item_embs_cache.size(0)
         return np.zeros((0, n_items), dtype=np.float32)

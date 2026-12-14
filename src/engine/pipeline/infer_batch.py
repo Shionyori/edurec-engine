@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..data.access import BundleAccess
+from ..models.recall.multi_interest import MultiInterestTwoTower
 from ..models.recall.semantic import (
     fuse_quality, normalize_minmax, rank_percentile,
 )
@@ -135,18 +136,30 @@ def infer_batch(model, encoder, bundle, config, item_ids: list[int] | None = Non
     targets = sorted(target_users) if target_users is not None else sorted(
         u.user_id for u in bundle.users)
 
-    # 只给「有历史」的用户构造需求文本，批量编码一次
+    # 只给「有历史」的用户构造需求文本，批量编码一次。
+    # 多峰多兴趣模型不需要拼接文本，直接保留最近历史资源的**下标序列**，
+    # 用资源向量矩阵逐条取 token 后做 K 头注意力池化。
     active = [u for u in targets if history.get(u)]
     text_of = access.text_by_id
-    need_texts = []
+    is_multi_interest = isinstance(model, MultiInterestTwoTower)
+    need_texts: list[str] = []
+    need_histories: list[list[int]] = []
     for user in active:
         acts = sorted(_as_rows(history[user]), key=lambda x: (x[1], x[0]))
         recent = acts[-config.recall_max_need_items:]
-        need_texts.append(" ".join(text_of.get(rid, "") for rid, _ in recent
-                                   if text_of.get(rid)))
+        if is_multi_interest:
+            need_histories.append([index_of[rid] for rid, _ in recent
+                                   if rid in index_of])
+        else:
+            need_texts.append(" ".join(text_of.get(rid, "") for rid, _ in recent
+                                       if text_of.get(rid)))
     need_users = active
-    semantic = (score_users(model, encoder, need_texts)
-                if need_texts else np.zeros((0, len(item_ids)), dtype=np.float32))
+    if is_multi_interest:
+        semantic = (score_users(model, encoder, [], history_items=need_histories)
+                    if need_histories else np.zeros((0, len(item_ids)), dtype=np.float32))
+    else:
+        semantic = (score_users(model, encoder, need_texts)
+                    if need_texts else np.zeros((0, len(item_ids)), dtype=np.float32))
 
     # 语义分逐用户 min-max 到 [0,1]，才能与质量分加权（W₂/内积的绝对尺度因模型而异）
     result = BatchResult(n_items=len(item_ids))

@@ -48,9 +48,11 @@ class EngineConfig:
     encoder_ngram_max: int = 2            # 二元组实测优于三元组（Top-10 类目准确率 0.618 vs 0.605）
     encoder_model: str = "all-MiniLM-L6-v2"   # encoder_kind=sentence_transformer 时使用
 
-    # 阶段一：双塔语义召回
-    # deterministic（点表示）| gaussian（分布表示）。
-    # 默认 deterministic：高斯扩展在 MOOCCube 上无收益（见 models/recall/gaussian.py 顶部实测结论）。
+    # 召回塔类型：
+    # deterministic（阶段一，点表示）| gaussian（阶段二，分布表示，已评测不启用）
+    # | multi_interest（阶段三，多峰多兴趣，可选）。
+    # 默认 deterministic：高斯扩展在 MOOCCube 上无收益（见 models/recall/gaussian.py 顶部结论）；
+    # 多兴趣在本地数据上待继续验证，保持 opt-in，不改变默认交付口径。
     tower_kind: str = "deterministic"
     recall_embed_dim: int = 128           # 双塔输出的召回向量维度
     recall_hidden_dim: int = 256          # 塔内隐层宽度
@@ -72,6 +74,15 @@ class EngineConfig:
     gaussian_variance_floor: float = 0.05  # 方差正则权重，防止方差塌缩退化成阶段一
     gaussian_max_std: float = 10.0         # 标准差上界，防方差爆炸
     gaussian_history_signal: bool = True   # 把历史长度作为需求塔输入（方差学得出来的前提）
+
+    # 阶段三：多峰多兴趣双塔（multi_interest）
+    multi_interest_k: int = 4              # 兴趣峰/头数 K（1 = 退化回单兴趣注意力池化）
+    # 实测教训：历史资源向量在 128 维空间中两两余弦差约 0.1 量级，温度 1.0 时
+    # 注意力接近均匀、K 个头会塌缩；温度 0.1 才能让注意力产生有效区分。
+    multi_interest_head_temperature: float = 0.1
+    # 多样性正则权重：权重过小（如 0.1）时 InfoNCE 的 max_k 会让一个头赢者通吃，
+    # 其余头与它重合后正则梯度也归零（cos² 在重合点是驻点）；1.0 可稳定避免塌缩。
+    multi_interest_diversity_weight: float = 1.0
     sparse_history_max: int = 2            # 「历史稀疏」评估：训练期只保留最近 N 条交互
                                            # （用于检验概率建模在冷启动/模糊需求上的价值）
     # 质量信号融合权重。CourseHub 在自建 MOOC 数据上网格搜索得到 (0.7, 0.2, 0.1)；
@@ -123,8 +134,14 @@ class EngineConfig:
             problems.append("encoder_dim 必须为正")
         if self.encoder_kind not in ("local", "sentence_transformer"):
             problems.append(f"未知 encoder_kind: {self.encoder_kind!r}")
-        if self.tower_kind not in ("deterministic", "gaussian"):
+        if self.tower_kind not in ("deterministic", "gaussian", "multi_interest"):
             problems.append(f"未知 tower_kind: {self.tower_kind!r}")
+        if self.multi_interest_k < 1:
+            problems.append("multi_interest_k 必须 >= 1")
+        if self.multi_interest_diversity_weight < 0:
+            problems.append("multi_interest_diversity_weight 不能为负")
+        if self.multi_interest_head_temperature <= 0:
+            problems.append("multi_interest_head_temperature 必须 > 0")
         if self.recall_sample_mode not in ("last_prefix", "all_prefixes"):
             problems.append(f"未知 recall_sample_mode: {self.recall_sample_mode!r}")
         if self.recall_epochs <= 0:

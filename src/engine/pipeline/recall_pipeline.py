@@ -88,6 +88,7 @@ def evaluate_ranking(model, encoder, bundle, split: UserSequenceSplit,
     index_of = {item: i for i, item in enumerate(item_ids)}
 
     need_texts: list[str] = []
+    history_items: list[list[int]] = []
     users: list[int] = []
     for user, targets in target_split.items():
         if not targets:
@@ -96,12 +97,16 @@ def evaluate_ranking(model, encoder, bundle, split: UserSequenceSplit,
         if not history:
             continue          # 没有训练历史 → 属于冷启动，另行统计
         need_texts.append(need_text_from(history, config.recall_max_need_items))
+        ordered = sorted(history, key=lambda x: (x.ts, x.item))
+        history_items.append([index_of[it.item] for it in ordered
+                              if it.item in index_of][-config.recall_max_need_items:])
         users.append(user)
 
     if not users:
         return {}
 
-    scores = score_users(model, encoder, need_texts)          # (U, n_items)
+    scores = score_users(model, encoder, need_texts,
+                         history_items=history_items)          # (U, n_items)
 
     # 屏蔽训练期已交互的课程
     seen_of: dict[int, set[int]] = {}
@@ -202,6 +207,8 @@ def _sampled_frames(split: UserSequenceSplit, item_ids: list[int], config,
             "candidates": candidates,              # 原始 item_id，顺序即索引基准
             "positive_idx": {index_of[p] for p in positives},
             "need": need_text_from(used, config.recall_max_need_items),
+            "history_items": [index_of[it.item] for it in used
+                              if it.item in index_of][-config.recall_max_need_items:],
             "seen": seen,
             "history_len": len(history),
             "used_len": len(used),
@@ -254,7 +261,9 @@ def evaluate_sampled(model, encoder, bundle, split: UserSequenceSplit,
         return {}
     need_texts = [f["need"] for f in frames]
     used_lens = [f["used_len"] for f in frames]
-    score_matrix = score_users(model, encoder, need_texts, history_len=used_lens)
+    history_items = [f["history_items"] for f in frames]
+    score_matrix = score_users(model, encoder, need_texts, history_len=used_lens,
+                               history_items=history_items)
 
     def scores_for(frame, cand_idx):
         return score_matrix[frame["row"]][cand_idx]

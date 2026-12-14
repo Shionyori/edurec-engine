@@ -25,6 +25,7 @@ from engine.data.io import load_bundle
 from engine.data.mooccube import load as load_mooccube
 from engine.data.platform import load as load_platform
 from engine.features.encoder import build_encoder, resource_text
+from engine.models.recall.multi_interest import MultiInterestTwoTower
 from engine.models.recall.semantic import TwoTowerSemantic
 from engine.pipeline.infer_batch import infer_batch, write_handoff
 
@@ -55,16 +56,19 @@ def load_model(cfg: EngineConfig, bundle, checkpoint_path: str):
                          f"`python -m scripts.train_semantic`")
     ckpt = torch.load(checkpoint_path, map_location="cpu")
 
-    # 批量推理当前只实现确定性双塔。高斯塔的学生塔输入多一维（历史长度），
-    # 权重形状不同；如果这里硬套 TwoTowerSemantic，会在 load_state_dict 时报错，
-    # 或者更糟——静默地按缺省历史长度打分。明确拒绝，避免交付错误结果。
+    # 高斯塔（阶段二）学生塔输入多一维（历史长度），权重形状与确定性塔不同，
+    # 且默认不启用；仍然明确拒绝，避免误加载后静默打出错误分数。
+    # 多峰多兴趣塔（阶段三）有独立的学生塔结构，这里按 checkpoint 类型恢复。
     tower_kind = ckpt.get("tower_kind", "deterministic")
-    if tower_kind != "deterministic":
+    if tower_kind == "gaussian":
         raise SystemExit(
             f"当前批量推理不支持 tower_kind={tower_kind!r} 的 checkpoint。\n"
             "高斯双塔（阶段二）已实现并评测，但默认不启用；"
-            "如需推理，请先用 --tower-kind deterministic 重新训练，"
+            "如需推理，请先用 --tower-kind deterministic 或 multi_interest 重新训练，"
             "或为 run_batch_infer 补齐高斯塔的批量打分入口。")
+    if tower_kind not in ("deterministic", "multi_interest"):
+        raise SystemExit(
+            f"未知的 tower_kind={tower_kind!r}，无法安全恢复 checkpoint。")
 
     item_texts = [resource_text(r) for r in
                   sorted(bundle.resources, key=lambda x: x.resource_id)]
@@ -93,13 +97,32 @@ def load_model(cfg: EngineConfig, bundle, checkpoint_path: str):
                 f"  当前指纹  : {current}\n"
                 "（换了数据集或资源内容变了；请用同一份数据重新训练）")
 
-    model = TwoTowerSemantic(in_dim=int(ckpt["in_dim"]),
-                             out_dim=int(ckpt["out_dim"]),
-                             hidden=cfg.recall_hidden_dim,
-                             dropout=cfg.recall_dropout,
-                             temperature=cfg.recall_temperature)
+    # 优先使用 checkpoint 自带的模型结构参数，避免推理端默认配置与训练时不同
+    # 导致 state_dict 形状不匹配或注意力温度被悄悄改成别的值。
+    saved_cfg = ckpt.get("config") or {}
+    hidden = int(saved_cfg.get("recall_hidden_dim", cfg.recall_hidden_dim))
+    in_dim = int(ckpt["in_dim"])
+    out_dim = int(ckpt["out_dim"])
+    if tower_kind == "multi_interest":
+        model = MultiInterestTwoTower(
+            in_dim=in_dim, out_dim=out_dim, hidden=hidden,
+            dropout=cfg.recall_dropout, temperature=cfg.recall_temperature,
+            num_interests=int(ckpt.get(
+                "multi_interest_k",
+                saved_cfg.get("multi_interest_k", cfg.multi_interest_k))),
+            diversity_weight=float(saved_cfg.get(
+                "multi_interest_diversity_weight",
+                cfg.multi_interest_diversity_weight)),
+            head_temperature=float(saved_cfg.get(
+                "multi_interest_head_temperature",
+                cfg.multi_interest_head_temperature)))
+    else:
+        model = TwoTowerSemantic(in_dim=in_dim, out_dim=out_dim, hidden=hidden,
+                                 dropout=cfg.recall_dropout,
+                                 temperature=cfg.recall_temperature)
     model.student_tower.load_state_dict(ckpt["student_tower"])
     model.item_tower.load_state_dict(ckpt["item_tower"])
+    model.tower_kind = tower_kind
     model.eval()
     return model, encoder, ckpt
 
@@ -156,14 +179,22 @@ def main() -> None:
     out_path = os.path.join(out_dir, "recommendations.json")
     envelope_path = os.path.join(out_dir, "recommendations.meta.json")
     now = int(time.time())
+    model_meta = {"name": ckpt.get("model_name", "semantic_two_tower"),
+                  "version": "v1",
+                  "encoder": encoder.version}
+    if ckpt.get("tower_kind") == "multi_interest":
+        model_meta["multi_interest_k"] = int(ckpt.get(
+            "multi_interest_k",
+            (ckpt.get("config") or {}).get("multi_interest_k",
+                                           cfg.multi_interest_k)))
     envelope = {
         "contract_version": 1,
         "generated_at": now,
         "run_id": time.strftime("%Y%m%d_%H%M%S", time.localtime(now)),
-        "model": {"name": ckpt.get("model_name", "semantic_two_tower"),
-                  "version": "v1",
-                  "encoder": encoder.version},
-        "method": {"recall": "semantic_two_tower",
+        "model": model_meta,
+        "method": {"recall": ("multi_interest_two_tower"
+                              if ckpt.get("tower_kind") == "multi_interest"
+                              else "semantic_two_tower"),
                    "rank": "quality_fusion",
                    "rerank": "seen_filter + top_n"},
         "top_n": cfg.top_n,
