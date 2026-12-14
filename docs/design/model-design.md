@@ -6,6 +6,8 @@
 > **上一版**：V1.0「双塔 DSSM + 多任务 DeepFM + MMR」，已整体移除，见 git 历史（截至 `9563a65`）
 > **概率式扩展**：已实现、已评测、暂不启用，结论与根因见
 > [`gaussian-recall-status.md`](gaussian-recall-status.md)
+> **多峰多兴趣扩展**：已实现、已评测、可选启用（`tower_kind="multi_interest"`），
+> 结论、诊断与设计见 [`multi-interest-status.md`](multi-interest-status.md)
 
 ---
 
@@ -17,6 +19,7 @@
 - §4 文本编码层
 - §5 召回模型：语义双塔（阶段一）
 - §6 概率式表示（阶段二，暂不启用）
+- §6.3 多峰多兴趣表示（阶段三，可选）
 - §7 质量信号融合
 - §8 评估方案
 - §9 批量推理与交接
@@ -106,6 +109,7 @@ src/engine/
   models/recall/
     semantic.py             语义双塔（阶段一）
     gaussian.py             概率式表示（阶段二，默认不启用）
+    multi_interest.py       多峰多兴趣（阶段三，可选，默认不启用）
     trainer.py              样本构造与训练循环
   pipeline/
     evaluate.py             命中类指标（Recall/HitRate/NDCG/MRR/AUC）
@@ -363,6 +367,15 @@ W₂² = ‖μ_u − μ_i‖² + Σ_d (σ_u,d − σ_i,d)²
 **完整分析、复现命令与四个后续方向见
 [`gaussian-recall-status.md`](gaussian-recall-status.md)**；代码已在 `main`，默认不启用。
 
+### 6.3 多峰多兴趣表示（阶段三，可选）
+
+高斯分布的方差无法学到区分度，因此改用**显式 K 个兴趣向量**表达多峰：
+历史资源逐条经过资源塔，再做 K 头注意力池化得到 `c_1..c_K`，候选打分取
+`score(u,i)=max_k <c_k, v_i>`；训练用同一 max 形式的 InfoNCE，并加兴趣头两两余弦平方
+正则防止塌缩。配置为 `tower_kind="multi_interest"`（`multi_interest_k=4`、注意力温度 0.1、
+多样性权重 1.0），默认仍为 `deterministic`。设计与实测见
+[`multi-interest-status.md`](multi-interest-status.md)。
+
 ---
 
 ## 7. 质量信号融合
@@ -487,6 +500,7 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
 | 6 | 检索 | 全量点积，不建 ANN | 资源量小；接口预留 faiss |
 | 7 | 负采样 | in-batch + 可选热门负样本 | 零构造开销；缓解「全推热门」 |
 | 8 | 概率式表示 | **已实现但不启用** | 实测无收益，根因是方差无区分度（§6） |
+| 8b | 多峰多兴趣 | **已实现，可选启用** | 显式 K 个兴趣峰 + max 融合；sim 上小幅优于确定性，默认仍关闭（§6.3） |
 | 9 | 质量融合权重 | **0.6 / 0.0 / 0.4**（非论文的 0.7/0.2/0.1） | 本数据集实测最优；无评分故 rating 权重为 0 |
 | 10 | 评估协议 | 1 vs N 采样候选 | 全量候选在 MOOCCube 上失效（§8.1） |
 | 11 | 训练/推理口径 | 校验语料指纹，不一致即报错 | 防止静默产出错误推荐 |
@@ -508,7 +522,8 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
    §7 的权重 0.6/0.4 也可能需要重新网格搜索（语义信号变强后最优权重会移动）。
 2. **纯语义弱于热门**（§7）。这说明在当前数据上「用户会选什么」主要由流行度驱动，
    个性化信号偏弱。MOOCCube 选课行为稀疏（每人中位 6 门）是原因之一。
-3. **概率式表示未生效**（§6）。
+3. **概率式表示未生效**（§6）；**多峰多兴趣已实现但默认关闭**（§6.3），
+   真实大样本收益待验证，需在真实快照上检查 `interest_diagnostics` 是否塌缩。
 
 ### 11.3 工程层面的待办
 

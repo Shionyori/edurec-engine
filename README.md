@@ -42,6 +42,10 @@ platform 是 Go + Vue 应用；双仓让 PyTorch/数据集与 Web 工具链互�
 2. **概率式（高斯分布）扩展已实现但不启用**——实测无收益，根因与后续方向见
    [`docs/design/gaussian-recall-status.md`](docs/design/gaussian-recall-status.md)。
 
+**多峰多兴趣（可选）**：`tower_kind="multi_interest"` 用 K 个兴趣向量（多头注意力池化 +
+`max_k` 打分）表达多峰兴趣，不改变交接契约；默认仍为 `deterministic`。可行性、设计与
+实测见 [`docs/design/multi-interest-status.md`](docs/design/multi-interest-status.md)。
+
 ## 环境与测试
 
 ```bash
@@ -66,6 +70,7 @@ python -m pytest
 ```bash
 python -m scripts.train_semantic --data-source mooccube
 python -m scripts.train_semantic --data-source mooccube --sparse-tail 2   # 加跑历史稀疏场景
+python -m scripts.train_semantic --data-source mooccube --tower-kind multi_interest --multi-interest-k 4  # 多峰多兴趣（可选）
 ```
 
 产出：
