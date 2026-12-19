@@ -93,7 +93,7 @@ DataBundle ──► BundleAccess
 | E2 | `pipeline/infer_batch.py` | 先 `fuse_quality(semantic=0)`（内部已除权重和），逐用户融合时再除一次 | 权重和 ≠ 1 时质量信号被平方级压低；默认 0.6/0/0.4 恰好掩盖 | ✅ 统一走 `_fuse_user_scores`，只除一次；新增回归测试 |
 | E3 | `features/encoder.py::CachedEncoder` | 缓存键只有文本 hash；缓存路径由 fit **之前**的 version 生成；`fit` 后不更新 version | 换语料后同一文本命中旧 IDF 向量，训练/推理口径被污染 | ✅ 缓存写入 `__version__` / `__corpus__` 元数据，加载时校验；`fit` 同步 version |
 | E4 | `config.py` | 没有集中校验 | 非法比例/权重/枚举在训练中途或评估空集才暴露 | ✅ `EngineConfig.validate()`，两个 CLI 入口调用 |
-| E5 | `scripts/run_batch_infer.py` | 硬编码 `TwoTowerSemantic`；高斯塔学生塔输入多一维，state_dict 形状不同 | `--tower-kind gaussian` 训练出的 checkpoint 无法推理（报错或静默错误） | ✅ 检测 `ckpt["tower_kind"]`，非 deterministic 明确退出 |
+| E5 | `scripts/run_batch_infer.py` | 硬编码 `TwoTowerSemantic`；高斯塔学生塔输入多一维，state_dict 形状不同 | `--tower-kind gaussian` 训练出的 checkpoint 无法推理（报错或静默错误） | ✅ 检测 `ckpt["tower_kind"]`：支持 `deterministic` / `multi_interest`，`gaussian` 明确退出 |
 | E6 | `features/encoder.py` | 类名 `LocalTfidfSvdEncoder` 与实际实现不符（SVD 已移除，只剩 hash + IDF） | 阅读者按名字推断行为会误解 | ⏳ 路线图 P2（改名为 `LocalHashIdfEncoder`，保留别名） |
 | E7 | `config.py` | `EngineConfig` 是 50+ 字段的 god dataclass | 参数归属不清、测试难构造、YAML 演进困难 | ⏳ 路线图 P2（拆成 Data/Encoder/Recall/Quality 四组，保留 facade） |
 | E8 | `models/recall/gaussian.py` | 已实现、已评测、默认不启用，但仍留在生产包路径 | 维护成本与误用风险（见 E5） | ⏳ 路线图 P3（移入 `research/` 或加显式 enable 开关） |
@@ -174,8 +174,10 @@ encoder/tower/sample 枚举、epochs/batch、评估 K 与负样本数。
 
 ### 4.6 高斯塔推理 fail-fast（E5）
 
-`run_batch_infer.load_model` 读取 `ckpt["tower_kind"]`，非 `deterministic` 时明确退出并给出
-可操作信息（重新训练或补齐高斯塔批量入口），避免加载形状不匹配的 state_dict 或静默错误打分。
+`run_batch_infer.load_model` 读取 `ckpt["tower_kind"]`：`deterministic` 与
+`multi_interest` 按各自结构（并从 checkpoint 读取 `multi_interest_k` 等参数）恢复；
+`gaussian` 仍明确退出并给出可操作信息（重新训练或补齐高斯塔批量入口），避免加载
+形状不匹配的 state_dict 或静默错误打分。
 
 ---
 

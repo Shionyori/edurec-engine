@@ -1,6 +1,6 @@
 # engine 待实现清单
 
-> 更新：2026-11-12
+> 更新：2026-12-14
 > 本文件只列 **engine 自身**的待办。跨仓/部署/平台侧的总清单在
 > [edurec-platform/docs/backlog.md](https://github.com/Shionyori/edurec-platform/blob/main/docs/backlog.md)。
 > 关联：[`architecture.md`](architecture.md)、[`contracts/README.md`](contracts/README.md)
@@ -12,6 +12,7 @@
 | **待实现** | 设计完成，只差编码/打包 |
 | **待设计** | 方向已定，方案需评审 |
 | **研究** | 需实验/数据验证 |
+| **已完成** | 已实现并验证，保留供对照 |
 
 ---
 
@@ -21,7 +22,10 @@
 - 离线/在线架构边界测试；
 - 契约 v1（schema + fixtures + 校验器）与数据流文档；
 - 研究脚本归档到 `src/kg/research/`，生产路径与研究报告分离；
-- 文档分层（core / contracts / design / reference）。
+- 文档分层（core / contracts / design / reference）；
+- 多峰多兴趣召回（`tower_kind="multi_interest"`，可选启用）已实现并接入训练/评估/推理/契约；
+  并完成生产化：用户级灰度/回退、按类型分目录的可回滚模型、逐条推荐解释、
+  多样性/兴趣诊断指标与 `run_summary.json`。
 
 ---
 
@@ -52,6 +56,8 @@
 | ENG-13 | 在 platform 真实快照上验证（带正文、真实行为量） | 待实现 | 产出指标与基线对比；记录数据规模 | 真实快照 |
 | ENG-14 | ANN（faiss）索引 | 待设计 | 资源量增长后接口不变、延迟可控 | 规模触发 |
 | ENG-15 | 在线推荐 serving（C3） | 暂不做 | 需独立部署单元、契约、压测与成本评估 | 明确立项 |
+| ENG-17 | **多峰多兴趣召回**（K 头注意力池化 + `max_k` 打分 + 多样性正则） | 已完成 | `tower_kind=multi_interest` 可训练/评估/推理通过契约；诊断不塌缩；不改变默认交付 | 无 |
+| ENG-18 | 在更多真实多类目快照上验证多兴趣并决定是否切换默认 | 研究 | 真实快照指标与 `interest_diagnostics` 可对比；再决定默认 `tower_kind` | ENG-13/ENG-17 |
 
 ---
 

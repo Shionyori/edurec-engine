@@ -26,6 +26,7 @@
 |---|---|
 | [`design/model-design.md`](design/model-design.md) | 模型设计、数据层、编码器、训练与评估 |
 | [`design/gaussian-recall-status.md`](design/gaussian-recall-status.md) | 概率式表示的负面结论与后续方向 |
+| [`design/multi-interest-status.md`](design/multi-interest-status.md) | 多峰多兴趣召回的可行性、设计、诊断与实测结果 |
 | [`design/architecture-review.md`](design/architecture-review.md) | 分层/数据访问/缓存/配置的评估与重构记录 |
 | [`../src/kg/README.md`](../src/kg/README.md) | 知识图谱/概念生成的生产路径 |
 | [`../src/kg/research/README.md`](../src/kg/research/README.md) | 研究脚本（不在运行时路径） |

@@ -21,10 +21,17 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from ..data.access import BundleAccess
+from ..models.recall.multi_interest import MultiInterestTwoTower
 from ..models.recall.semantic import (
     fuse_quality, normalize_minmax, rank_percentile,
 )
-from ..models.recall.trainer import prepare_item_matrix, score_users
+from ..models.recall.trainer import (
+    prepare_item_matrix, score_users, select_history_ids,
+)
+from .explain import (
+    explain_cold_start, explain_deterministic, explain_multi_interest,
+    titles_by_resource,
+)
 
 
 @dataclass
@@ -34,6 +41,7 @@ class Recommendation:
     user_id: int
     item_ids: list[int] = field(default_factory=list)
     scores: list[float] = field(default_factory=list)
+    reasons: list[str] = field(default_factory=list)       # 与 item_ids 一一对应
 
     def __len__(self) -> int:
         return len(self.item_ids)
@@ -46,6 +54,7 @@ class BatchResult:
     recommendations: dict[int, Recommendation] = field(default_factory=dict)
     cold_start_users: int = 0            # 无历史、走热门兜底的用户数
     n_items: int = 0
+    model_usage: dict[str, int] = field(default_factory=dict)  # 各模型实际服务用户数
 
     def as_id_lists(self) -> dict[int, list[int]]:
         return {u: r.item_ids for u, r in self.recommendations.items()}
@@ -135,21 +144,43 @@ def infer_batch(model, encoder, bundle, config, item_ids: list[int] | None = Non
     targets = sorted(target_users) if target_users is not None else sorted(
         u.user_id for u in bundle.users)
 
-    # 只给「有历史」的用户构造需求文本，批量编码一次
+    # 只给「有历史」的用户构造需求文本，批量编码一次。
+    # 多峰多兴趣模型不需要拼接文本，直接保留最近历史资源的**下标序列**，
+    # 用资源向量矩阵逐条取 token 后做 K 头注意力池化。
+    # 历史序列统一走 `select_history_ids`（可配置去重），保证训练/评估/推理同口径。
     active = [u for u in targets if history.get(u)]
     text_of = access.text_by_id
-    need_texts = []
+    is_multi_interest = isinstance(model, MultiInterestTwoTower)
+    dedup_history = getattr(config, "multi_interest_dedup_history", True)
+    need_texts: list[str] = []
+    need_histories: list[list[int]] = []
+    histories_idx_by_row: list[list[int]] = []
+    histories_ids_by_row: list[list[int]] = []
     for user in active:
         acts = sorted(_as_rows(history[user]), key=lambda x: (x[1], x[0]))
         recent = acts[-config.recall_max_need_items:]
-        need_texts.append(" ".join(text_of.get(rid, "") for rid, _ in recent
-                                   if text_of.get(rid)))
+        all_known_ids = [rid for rid, _ in acts if rid in index_of]
+        selected_ids = select_history_ids(
+            all_known_ids, config.recall_max_need_items, dedup_history)
+        selected_idx = [index_of[rid] for rid in selected_ids]
+        histories_ids_by_row.append(selected_ids)
+        histories_idx_by_row.append(selected_idx)
+        if is_multi_interest:
+            need_histories.append(selected_idx)
+        else:
+            need_texts.append(" ".join(text_of.get(rid, "") for rid, _ in recent
+                                       if text_of.get(rid)))
     need_users = active
-    semantic = (score_users(model, encoder, need_texts)
-                if need_texts else np.zeros((0, len(item_ids)), dtype=np.float32))
+    if is_multi_interest:
+        semantic = (score_users(model, encoder, [], history_items=need_histories)
+                    if need_histories else np.zeros((0, len(item_ids)), dtype=np.float32))
+    else:
+        semantic = (score_users(model, encoder, need_texts)
+                    if need_texts else np.zeros((0, len(item_ids)), dtype=np.float32))
 
     # 语义分逐用户 min-max 到 [0,1]，才能与质量分加权（W₂/内积的绝对尺度因模型而异）
     result = BatchResult(n_items=len(item_ids))
+    picks_by_row: list[list[int]] = []
     for row, user in enumerate(need_users):
         scores = semantic[row].astype(np.float64)
         lo, hi = float(scores.min()), float(scores.max())
@@ -158,25 +189,47 @@ def infer_batch(model, encoder, bundle, config, item_ids: list[int] | None = Non
 
         seen = {rid for rid, _ in _as_rows(history[user])}
         order = np.argsort(-fused)
-        picked_ids, picked_scores = [], []
+        picked_ids, picked_scores, picked_indices = [], [], []
         for idx in order:
             item = item_ids[int(idx)]
             if item in seen:                      # 契约要求：不在推荐里包含已交互内容
                 continue
             picked_ids.append(item)
             picked_scores.append(float(fused[int(idx)]))
+            picked_indices.append(int(idx))
             if len(picked_ids) >= config.top_n:
                 break
         result.recommendations[user] = Recommendation(user, picked_ids, picked_scores)
+        picks_by_row.append(picked_indices)
 
-    # 冷启动用户：热门兜底
+    # 逐条推荐解释（与推荐列表一一对应）
+    item_titles = titles_by_resource(bundle.resources)
+    if is_multi_interest:
+        batch_reasons = explain_multi_interest(
+            model, histories_idx_by_row, histories_ids_by_row,
+            picks_by_row, item_titles)
+    else:
+        batch_reasons = explain_deterministic(
+            model, histories_idx_by_row, histories_ids_by_row,
+            picks_by_row, item_titles)
+    for row, user in enumerate(need_users):
+        rec = result.recommendations[user]
+        reasons = batch_reasons[row] if row < len(batch_reasons) else []
+        rec.reasons = (reasons + [""] * len(rec.item_ids))[:len(rec.item_ids)]
+    result.model_usage[("multi_interest" if is_multi_interest
+                        else "deterministic")] = len(need_users)
+
+    # 冷启动用户：热门兜底（也附可读理由）
     for user in targets:
         if history.get(user):
             continue
         picked = popular_order[:config.top_n]
         result.recommendations[user] = Recommendation(
-            user, picked, [float(popularity_norm[index_of[i]]) for i in picked])
+            user, picked, [float(popularity_norm[index_of[i]]) for i in picked],
+            explain_cold_start(len(picked)))
         result.cold_start_users += 1
+    result.model_usage[("multi_interest" if is_multi_interest
+                        else "deterministic")] = len(result.recommendations)
 
     return result
 
@@ -207,6 +260,10 @@ def write_handoff(result: BatchResult, out_path: str, envelope_path: str | None 
         data = dict(envelope)
         data["scores"] = {str(r.user_id): [round(float(s), 6) for s in r.scores]
                           for r in result.recommendations.values() if r.scores}
+        if any(r.reasons for r in result.recommendations.values()):
+            data["reasons"] = {
+                str(r.user_id): (list(r.reasons) + [""] * len(r.item_ids))[:len(r.item_ids)]
+                for r in result.recommendations.values()}
         parent = os.path.dirname(envelope_path)
         if parent:
             os.makedirs(parent, exist_ok=True)

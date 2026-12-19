@@ -26,10 +26,11 @@ from engine.data.mooccube import load as load_mooccube
 from engine.data.platform import load as load_platform
 from engine.features.encoder import build_encoder, resource_text
 from engine.models.recall.trainer import (
-    build_interactions, prepare_item_matrix, train_tower,
+    build_history_index_tensor, build_interactions, prepare_item_matrix,
+    select_history_ids, train_tower,
 )
 from engine.pipeline.recall_pipeline import (
-    evaluate_popularity_sampled, evaluate_sampled,
+    evaluate_catalog_diversity, evaluate_popularity_sampled, evaluate_sampled,
     evaluate_text_similarity_sampled, need_text_from, split_user_interactions,
 )
 
@@ -56,8 +57,15 @@ def main() -> None:
                     help="模型目录（默认 model/；相对当前工作目录）")
     ap.add_argument("--epochs", type=int, default=None)
     ap.add_argument("--tower-kind", default=None,
-                    choices=["deterministic", "gaussian"],
-                    help="deterministic=阶段一（默认）；gaussian=阶段二概率式表示")
+                    choices=["deterministic", "gaussian", "multi_interest"],
+                    help="deterministic=阶段一（默认）；gaussian=阶段二概率式表示；"
+                         "multi_interest=阶段三多峰多兴趣表示")
+    ap.add_argument("--multi-interest-k", type=int, default=None,
+                    help="多峰多兴趣模型的兴趣峰数 K（仅 --tower-kind multi_interest 生效）")
+    ap.add_argument("--multi-interest-diversity", type=float, default=None,
+                    help="多兴趣头两两余弦平方正则权重（默认 1.0）")
+    ap.add_argument("--multi-interest-temperature", type=float, default=None,
+                    help="多兴趣注意力打分温度（默认 0.1）")
     ap.add_argument("--sample-mode", default=None,
                     choices=["last_prefix", "all_prefixes"])
     ap.add_argument("--negatives", type=int, default=None,
@@ -84,6 +92,12 @@ def main() -> None:
         cfg.recall_epochs = args.epochs
     if args.tower_kind is not None:
         cfg.tower_kind = args.tower_kind
+    if args.multi_interest_k is not None:
+        cfg.multi_interest_k = args.multi_interest_k
+    if args.multi_interest_diversity is not None:
+        cfg.multi_interest_diversity_weight = args.multi_interest_diversity
+    if args.multi_interest_temperature is not None:
+        cfg.multi_interest_head_temperature = args.multi_interest_temperature
     if args.sample_mode is not None:
         cfg.recall_sample_mode = args.sample_mode
     if args.negatives is not None:
@@ -106,8 +120,11 @@ def main() -> None:
     print(f"[split] 训练用户 {len(split.train)} 训练交互 {len(train_ints)}")
 
     encoder = build_encoder(cfg)
+    # 资源语料取自完整 bundle，而不是只取训练期交互里出现过的资源：否则
+    # 只在验证/测试期出现的资源会以空文本参与训练，且训练/推理语料指纹不一致。
+    item_texts = {r.resource_id: resource_text(r) for r in bundle.resources}
     t0 = time.time()
-    model = train_tower(encoder, train_ints, item_ids, cfg)
+    model = train_tower(encoder, train_ints, item_ids, cfg, item_texts=item_texts)
     print(f"[train:{cfg.tower_kind}] {time.time() - t0:.1f}s  "
           f"loss {model.loss_history[0]:.4f} -> {model.loss_history[-1]:.4f}")
 
@@ -139,9 +156,34 @@ def main() -> None:
             hist_lens,
             torch.tensor(encoder.encode(item_texts), dtype=torch.float32))
 
+    # 多兴趣扩展需要确认「K 个头确实分成了多个峰」，而不是塌缩成同义向量。
+    if cfg.tower_kind == "multi_interest":
+        item_texts = [resource_text(r) for r in
+                      sorted(bundle.resources, key=lambda x: x.resource_id)]
+        prepare_item_matrix(model, encoder, item_texts)
+        item_index = {item: i for i, item in enumerate(item_ids)}
+        histories = []
+        for user, acts in split.test.items():
+            history = split.train.get(user, [])
+            if not history or not acts:
+                continue
+            ordered = sorted(history, key=lambda x: (x.ts, x.item))
+            raw_ids = [item_index[it.item] for it in ordered
+                       if it.item in item_index]
+            histories.append(select_history_ids(
+                raw_ids, cfg.recall_max_need_items,
+                cfg.multi_interest_dedup_history))
+        if histories:
+            hist_idx = build_history_index_tensor(histories)
+            tokens = model.item_embs_cache[hist_idx.clamp(min=0)]
+            report["interest_diagnostics"] = model.interest_report(
+                tokens, hist_idx >= 0)
+
     t0 = time.time()
     report["semantic_two_tower"] = evaluate_sampled(
         model, encoder, bundle, split, item_ids, cfg, n_negatives=n_neg)
+    report["recommendation_diversity"] = evaluate_catalog_diversity(
+        model, encoder, bundle, split, item_ids, cfg, top_k=10)
     if args.sparse_tail:
         report[f"semantic_two_tower_sparse{args.sparse_tail}"] = evaluate_sampled(
             model, encoder, bundle, split, item_ids, cfg, n_negatives=n_neg,
@@ -173,6 +215,17 @@ def main() -> None:
         print("\n=== 不确定性诊断（概率式扩展是否成立）===")
         for k, v in report["uncertainty"].items():
             print(f"  {k:20s} {v:+.4f}")
+    if "interest_diagnostics" in report:
+        print("\n=== 多兴趣诊断（K 个头是否分峰）===")
+        for k, v in report["interest_diagnostics"].items():
+            print(f"  {k:20s} {v:+.4f}")
+    if "recommendation_diversity" in report:
+        print("\n=== 推荐多样性 / 兴趣利用率（全量 top-10）===")
+        for k, v in report["recommendation_diversity"].items():
+            if isinstance(v, float):
+                print(f"  {k:26s} {v:+.4f}")
+            else:
+                print(f"  {k:26s} {v}")
 
     os.makedirs(cfg.model_dir, exist_ok=True)
     # 语料指纹：编码器的 IDF 权重来自语料，换一份资源数据就会产出不同的向量。
@@ -181,7 +234,9 @@ def main() -> None:
     corpus_fingerprint = hashlib.sha256(
         "".join(sorted(resource_text(r) for r in bundle.resources)).encode("utf-8")
     ).hexdigest()[:16]
-    torch.save({
+    model_name = ("semantic_two_tower" if cfg.tower_kind == "deterministic"
+                  else f"semantic_{cfg.tower_kind}_two_tower")
+    checkpoint = {
         "student_tower": model.student_tower.state_dict(),
         "item_tower": model.item_tower.state_dict(),
         "in_dim": model.in_dim,
@@ -189,7 +244,7 @@ def main() -> None:
         "encoder_version": encoder.version,
         "corpus_fingerprint": corpus_fingerprint,
         "item_ids": item_ids,
-        "model_name": "semantic_two_tower",
+        "model_name": model_name,
         "tower_kind": getattr(model, "tower_kind", "deterministic"),
         "config": {
             "recall_embed_dim": cfg.recall_embed_dim,
@@ -199,7 +254,15 @@ def main() -> None:
             "quality_w_popularity": cfg.quality_w_popularity,
             "top_n": cfg.top_n,
         },
-    }, os.path.join(cfg.model_dir, "semantic_recall.pt"))
+    }
+    if cfg.tower_kind == "multi_interest":
+        checkpoint["multi_interest_k"] = cfg.multi_interest_k
+        checkpoint["config"].update({
+            "multi_interest_k": cfg.multi_interest_k,
+            "multi_interest_diversity_weight": cfg.multi_interest_diversity_weight,
+            "multi_interest_head_temperature": cfg.multi_interest_head_temperature,
+        })
+    torch.save(checkpoint, os.path.join(cfg.model_dir, "semantic_recall.pt"))
     with open(os.path.join(cfg.model_dir, "metrics_semantic.json"), "w",
               encoding="utf-8") as f:
         json.dump(report, f, indent=2, ensure_ascii=False)

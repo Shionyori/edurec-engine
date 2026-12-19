@@ -18,8 +18,10 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..data.access import BundleAccess
+from ..models.recall.multi_interest import MultiInterestTwoTower
 from ..models.recall.trainer import (
-    PREFIX_SEP, Interaction, prepare_item_matrix, score_users,
+    PREFIX_SEP, Interaction, build_history_index_tensor, prepare_item_matrix,
+    score_users, select_history_ids,
 )
 from .evaluate import aggregate_ranking_metrics
 
@@ -88,6 +90,7 @@ def evaluate_ranking(model, encoder, bundle, split: UserSequenceSplit,
     index_of = {item: i for i, item in enumerate(item_ids)}
 
     need_texts: list[str] = []
+    history_items: list[list[int]] = []
     users: list[int] = []
     for user, targets in target_split.items():
         if not targets:
@@ -96,12 +99,18 @@ def evaluate_ranking(model, encoder, bundle, split: UserSequenceSplit,
         if not history:
             continue          # 没有训练历史 → 属于冷启动，另行统计
         need_texts.append(need_text_from(history, config.recall_max_need_items))
+        ordered = sorted(history, key=lambda x: (x.ts, x.item))
+        raw_ids = [index_of[it.item] for it in ordered if it.item in index_of]
+        history_items.append(select_history_ids(
+            raw_ids, config.recall_max_need_items,
+            getattr(config, "multi_interest_dedup_history", True)))
         users.append(user)
 
     if not users:
         return {}
 
-    scores = score_users(model, encoder, need_texts)          # (U, n_items)
+    scores = score_users(model, encoder, need_texts,
+                         history_items=history_items)          # (U, n_items)
 
     # 屏蔽训练期已交互的课程
     seen_of: dict[int, set[int]] = {}
@@ -196,12 +205,16 @@ def _sampled_frames(split: UserSequenceSplit, item_ids: list[int], config,
             continue
         used = history[-history_tail:] if history_tail > 0 else history
         candidates = sample_candidates(rng, user, positives, seen, item_ids, n_negatives)
+        raw_used = [index_of[it.item] for it in used if it.item in index_of]
         frames.append({
             "row": len(frames),                    # 与打分矩阵的行号对齐
             "user": user,
             "candidates": candidates,              # 原始 item_id，顺序即索引基准
             "positive_idx": {index_of[p] for p in positives},
             "need": need_text_from(used, config.recall_max_need_items),
+            "history_items": select_history_ids(
+                raw_used, config.recall_max_need_items,
+                getattr(config, "multi_interest_dedup_history", True)),
             "seen": seen,
             "history_len": len(history),
             "used_len": len(used),
@@ -254,7 +267,9 @@ def evaluate_sampled(model, encoder, bundle, split: UserSequenceSplit,
         return {}
     need_texts = [f["need"] for f in frames]
     used_lens = [f["used_len"] for f in frames]
-    score_matrix = score_users(model, encoder, need_texts, history_len=used_lens)
+    history_items = [f["history_items"] for f in frames]
+    score_matrix = score_users(model, encoder, need_texts, history_len=used_lens,
+                               history_items=history_items)
 
     def scores_for(frame, cand_idx):
         return score_matrix[frame["row"]][cand_idx]
@@ -279,6 +294,113 @@ def evaluate_popularity_sampled(split: UserSequenceSplit, item_ids: list[int], c
         return np.array([counts.get(item_ids[i], 0) for i in cand_idx], dtype=float)
 
     return _metrics_from_scores(frames, scores_for, item_ids, config)
+
+
+def evaluate_catalog_diversity(model, encoder, bundle, split: UserSequenceSplit,
+                               item_ids: list[int], config, top_k: int = 10,
+                               use_val: bool = False) -> dict:
+    """在评价用户上计算 top-K 推荐的多样性/覆盖度与多兴趣头利用率。
+
+    与排序指标互补：多峰多兴趣的商业价值不只是「命中」，还包括推荐列表能覆盖
+    用户多个兴趣方向（类目多样性、目录覆盖度、K 个兴趣头是否被真正用到）。
+    该评估沿用同一批可评估用户（有训练历史 + 测试期有正样本），但排序在**全量资源**
+    上做（剔除训练期已交互），更接近线上推荐列表的形态。
+    """
+    access = BundleAccess(bundle)
+    prepare_item_matrix(model, encoder, access.item_texts(item_ids))
+    index_of = {item: i for i, item in enumerate(item_ids)}
+    target_split = split.val if use_val else split.test
+    category_of = {r.resource_id: r.category_id for r in bundle.resources}
+    all_categories = set(category_of.values())
+    n_categories = max(1, len(all_categories))
+
+    rows = []
+    for user, targets in target_split.items():
+        history = sorted(split.train.get(user, []), key=lambda x: (x.ts, x.item))
+        if not history or not targets:
+            continue
+        raw_ids = [index_of[it.item] for it in history if it.item in index_of]
+        if not raw_ids:
+            continue
+        hist_items = select_history_ids(
+            raw_ids, config.recall_max_need_items,
+            getattr(config, "multi_interest_dedup_history", True))
+        rows.append({
+            "user": user,
+            "need": need_text_from(history, config.recall_max_need_items),
+            "history_items": hist_items,
+            "seen": {it.item for it in history},
+        })
+    if not rows:
+        return {}
+
+    score_matrix = score_users(
+        model, encoder, [r["need"] for r in rows],
+        history_items=[r["history_items"] for r in rows])
+
+    is_multi = isinstance(model, MultiInterestTwoTower)
+    if is_multi:
+        hist_idx = build_history_index_tensor([r["history_items"] for r in rows])
+        interests, _ = model.interests_from_history_idx(hist_idx, model.item_embs_cache)
+        interest_np = interests.detach().cpu().numpy()
+        item_mat_np = model.item_embs_cache.detach().cpu().numpy()
+        k_heads = model.num_interests
+        global_head_counts = np.zeros(k_heads, dtype=np.float64)
+        head_entropies: list[float] = []
+
+    category_coverages: list[float] = []
+    category_entropies: list[float] = []
+    max_shares: list[float] = []
+    catalog: set[int] = set()
+
+    for row, frame in enumerate(rows):
+        scores = np.asarray(score_matrix[row], dtype=np.float64).copy()
+        for rid in frame["seen"]:
+            idx = index_of.get(rid)
+            if idx is not None:
+                scores[idx] = -np.inf
+        order = np.argsort(-scores)[:top_k]
+        picked = [int(i) for i in order if np.isfinite(scores[int(i)])]
+        if not picked:
+            continue
+        catalog.update(item_ids[i] for i in picked)
+        cats = [category_of.get(item_ids[i], -1) for i in picked]
+        unique_cats = set(cats)
+        category_coverages.append(float(len(unique_cats)))
+        counts = np.array([cats.count(c) for c in unique_cats], dtype=np.float64)
+        probs = counts / counts.sum()
+        denom = np.log(min(len(picked), n_categories))
+        category_entropies.append(
+            float(-(probs * np.log(probs)).sum() / denom) if denom > 1e-12 else 0.0)
+        max_shares.append(float(counts.max() / counts.sum()))
+
+        if is_multi:
+            sims = interest_np[row] @ item_mat_np[picked].T       # (K, top_k)
+            head_for = sims.argmax(axis=0)                        # 每个推荐命中的兴趣头
+            head_counts = np.bincount(head_for, minlength=k_heads).astype(np.float64)
+            global_head_counts += head_counts
+            p = head_counts / max(1.0, head_counts.sum())
+            p = p[p > 0]
+            k_entropy = float(-(p * np.log(p)).sum() / np.log(k_heads)) if k_heads > 1 else 0.0
+            head_entropies.append(k_entropy)
+
+    result: dict = {
+        "n_users": float(len(rows)),
+        "top_k": int(top_k),
+        "category_coverage_mean": float(np.mean(category_coverages)) if category_coverages else 0.0,
+        "category_entropy_mean": float(np.mean(category_entropies)) if category_entropies else 0.0,
+        "dominant_category_share_mean": float(np.mean(max_shares)) if max_shares else 0.0,
+        "catalog_coverage": float(len(catalog) / len(item_ids)) if item_ids else 0.0,
+        "catalog_items": float(len(catalog)),
+    }
+    if is_multi:
+        total = float(global_head_counts.sum())
+        result["head_usage_entropy_mean"] = (
+            float(np.mean(head_entropies)) if head_entropies else 0.0)
+        result["head_usage_share"] = (
+            [float(x / total) for x in global_head_counts] if total > 0 else [])
+        result["effective_heads"] = float(int((global_head_counts > 0).sum()))
+    return result
 
 
 def evaluate_text_similarity_sampled(encoder, bundle, split: UserSequenceSplit,

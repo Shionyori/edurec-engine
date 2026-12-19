@@ -6,6 +6,8 @@
 > **上一版**：V1.0「双塔 DSSM + 多任务 DeepFM + MMR」，已整体移除，见 git 历史（截至 `9563a65`）
 > **概率式扩展**：已实现、已评测、暂不启用，结论与根因见
 > [`gaussian-recall-status.md`](gaussian-recall-status.md)
+> **多峰多兴趣扩展**：已实现、已评测、可选启用（`tower_kind="multi_interest"`），
+> 结论、诊断与设计见 [`multi-interest-status.md`](multi-interest-status.md)
 
 ---
 
@@ -17,6 +19,7 @@
 - §4 文本编码层
 - §5 召回模型：语义双塔（阶段一）
 - §6 概率式表示（阶段二，暂不启用）
+- §6.3 多峰多兴趣表示（阶段三，可选）
 - §7 质量信号融合
 - §8 评估方案
 - §9 批量推理与交接
@@ -106,11 +109,15 @@ src/engine/
   models/recall/
     semantic.py             语义双塔（阶段一）
     gaussian.py             概率式表示（阶段二，默认不启用）
+    multi_interest.py       多峰多兴趣（阶段三，可选，默认不启用）
     trainer.py              样本构造与训练循环
   pipeline/
     evaluate.py             命中类指标（Recall/HitRate/NDCG/MRR/AUC）
-    recall_pipeline.py      时间序切分、采样候选评估协议、对照基线
-    infer_batch.py          批量推理与交接文件写出
+    recall_pipeline.py      时间序切分、采样候选评估协议、对照基线、多样性指标
+    infer_batch.py          批量推理与交接文件写出（含 reasons）
+    explain.py              逐条推荐解释（多兴趣命中兴趣头/确定性历史相似）
+    diagnostics.py          推理期兴趣诊断与解释覆盖率
+    rollout.py              用户级灰度分桶与主/回退模型结果合并
 scripts/
   gen_sim_data.py           模拟数据 → dataset/sim
   train_semantic.py         训练 + 评估（含对照基线）
@@ -363,6 +370,19 @@ W₂² = ‖μ_u − μ_i‖² + Σ_d (σ_u,d − σ_i,d)²
 **完整分析、复现命令与四个后续方向见
 [`gaussian-recall-status.md`](gaussian-recall-status.md)**；代码已在 `main`，默认不启用。
 
+### 6.3 多峰多兴趣表示（阶段三，可选）
+
+高斯分布的方差无法学到区分度，因此改用**显式 K 个兴趣向量**表达多峰：
+历史资源逐条经过资源塔，再做 K 头注意力池化得到 `c_1..c_K`，候选打分取
+`score(u,i)=max_k <c_k, v_i>`；训练用同一 max 形式的 InfoNCE，并加兴趣头两两余弦平方
+正则防止塌缩。配置为 `tower_kind="multi_interest"`（`multi_interest_k=4`、注意力温度 0.1、
+多样性权重 1.0），默认仍为 `deterministic`。生产化能力包括：历史资源去重
+（`multi_interest_dedup_history=True`）、用户级稳定分桶灰度（`--rollout-percent` +
+`--fallback-model-dir`）、回滚（`--rollout-percent 0` / `handoff.sh --rollback`）、
+逐条推荐理由、`recommendation_diversity` 与 `interest_diagnostics` 指标、`run_summary.json`
+运行摘要；模型按类型保存到 `model/<tower_kind>/semantic_recall.pt`，互不覆盖。
+设计与实测见 [`multi-interest-status.md`](multi-interest-status.md)。
+
 ---
 
 ## 7. 质量信号融合
@@ -450,12 +470,15 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
 ## 9. 批量推理与交接
 
 ```
-加载模型（校验编码器版本 + 资源语料指纹）
-  → 遍历全量用户：
-       有历史 → 需求文本 → 语义分 → 质量融合 → 降序
+加载模型（校验编码器版本 + 资源语料指纹；灰度时另加载回退模型）
+  → 遍历全量用户（灰度时按 sha256(seed:user_id) 分桶到主/回退模型）：
+       有历史 → 多兴趣/需求文本 → 语义分 → 质量融合 → 降序
        无历史 → 热门兜底
   → 过滤该用户已交互的课程 + 去重 → top-N
-  → 写出 recommendations.json（+ 旁挂信封）
+  → 生成逐条 reasons：多兴趣=命中兴趣头+代表历史资源；确定性=最相似历史资源；
+     冷启动=热门兜底理由
+  → 写出 recommendations.json + recommendations.meta.json
+     （model/method/rollout/diagnostics/scores/reasons）+ run_summary.json
 ```
 
 **交接契约**（`docs/contracts/platform-contract.md`）的硬约束：
@@ -468,6 +491,9 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
 | **先写临时文件再原子重命名** | `*.tmp` + `os.replace`，避免 platform 读到写了一半的文件 |
 | 覆盖全量用户 | 遍历 `bundle.users`，冷启动计数并上报 |
 | 自行去重、按相关性降序 | 出口处理 |
+| 可解释：reasons 与主文件逐条对齐 | 多兴趣/确定性/冷启动统一生成，出口跑信封校验 |
+| 可灰度/可回滚：rollout 与诊断元信息 | 主文件形状不变；信封记录 `rollout`/`diagnostics`，平台运行记录可追溯 |
+| 可度量：运行摘要 | 每次推理写出 `run_summary.json`（用户/冷启动/模型分流/解释覆盖/兴趣诊断/契约校验/耗时） |
 
 **口径一致性校验**：推理前比对 `encoder_version`（参数）**与资源语料指纹**（数据），
 不一致时**明确报错退出**而非静默产出错误推荐。
@@ -487,6 +513,8 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
 | 6 | 检索 | 全量点积，不建 ANN | 资源量小；接口预留 faiss |
 | 7 | 负采样 | in-batch + 可选热门负样本 | 零构造开销；缓解「全推热门」 |
 | 8 | 概率式表示 | **已实现但不启用** | 实测无收益，根因是方差无区分度（§6） |
+| 8b | 多峰多兴趣 | **已实现，可选启用** | 显式 K 个兴趣峰 + max 融合；sim 上优于确定性，默认仍关闭（§6.3） |
+| 8c | 多兴趣生产化 | **已实现** | 用户级灰度 + 回退合并 + 分类型模型目录回滚 + 逐条推荐理由 + 运行摘要/诊断指标 |
 | 9 | 质量融合权重 | **0.6 / 0.0 / 0.4**（非论文的 0.7/0.2/0.1） | 本数据集实测最优；无评分故 rating 权重为 0 |
 | 10 | 评估协议 | 1 vs N 采样候选 | 全量候选在 MOOCCube 上失效（§8.1） |
 | 11 | 训练/推理口径 | 校验语料指纹，不一致即报错 | 防止静默产出错误推荐 |
@@ -508,7 +536,8 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
    §7 的权重 0.6/0.4 也可能需要重新网格搜索（语义信号变强后最优权重会移动）。
 2. **纯语义弱于热门**（§7）。这说明在当前数据上「用户会选什么」主要由流行度驱动，
    个性化信号偏弱。MOOCCube 选课行为稀疏（每人中位 6 门）是原因之一。
-3. **概率式表示未生效**（§6）。
+3. **概率式表示未生效**（§6）；**多峰多兴趣已实现但默认关闭**（§6.3），
+   真实大样本收益待验证，需在真实快照上检查 `interest_diagnostics` 是否塌缩。
 
 ### 11.3 工程层面的待办
 
@@ -526,3 +555,4 @@ score_i = w₁ · sim(q, c_i) + w₂ · ratinĝ_i + w₃ · popularitŷ_i
 | 让学生需求更接近真实意图（查询/学习目标） | 高 | 中（需 platform 新增字段） |
 | 序列建模学生行为（支持不确定性） | 未知 | 高（见警告文档方向 2） |
 | 多路召回（语义 + 协同 + 图） | 中 | 中（须处理去重与分数融合） |
+| 多兴趣真实数据验证/调权/时间衰减与行为权重 | 待数据 | 中（接口已备，只改特征与参数） |
